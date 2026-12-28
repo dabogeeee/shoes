@@ -10,7 +10,32 @@
 curl -fsSL https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh -o install.sh && sh install.sh
 ```
 
-> 首次安装完成后会自动注册管理命令 `shoes-ctl`，后续随时运行 `shoes-ctl` 即可查看节点与订阅、查看状态/日志、重新配置、重启、更新或卸载。
+> 首次安装完成后会自动注册全局管理指令 **`shoes-ctl`**（即使通过 `curl ... | sh` 安装也会自动落地）。
+
+### 日常管理指令（`shoes-ctl`）
+
+部署完成后，在 VPS 上直接输入 `shoes-ctl` 即可打开交互式管理面板：
+
+```sh
+shoes-ctl
+```
+
+菜单包含以下核心功能（修改配置后均会自动通过 `shoes check` 校验、重启服务并刷新订阅链接）：
+
+1. **配置其他协议**：随时新增或停用 `VLESS+WS(CF)`、`AnyTLS`、`Hysteria2`、`VLESS+Reality`，完整保留已有协议的端口、UUID、密码与密钥；若新增协议需要证书而当前尚无证书，会自动引导完成证书配置。
+2. **修改已配置参数**：支持单独修改**证书类型/路径/ACME 配置**、**任意协议的监听端口**（随机或手动）、**各协议详细参数**（CF 域名、优选 IP、WS 路径、密码、UUID、Reality 伪装目标与密钥等）、**节点名称前缀**，或完整重新配置。
+3. **查看订阅链接**：直接展示所有已启用协议的 v2rayN 分享链接、Base64 合并订阅及需放行端口清单。
+4. **检查脚本的更新**：对比远端最新版本与校验和，通过 `sh -n` 语法验证后一键更新本地 `shoes-ctl` 脚本（同时检查 `shoes` 核心二进制是否有新 Release）。
+5. **运维操作**：支持查看服务状态与最近日志、重启 `shoes` 服务、更新 `shoes` 核心二进制以及彻底卸载。
+
+也支持免菜单快捷子命令：
+
+```sh
+shoes-ctl sub      # 直接输出 v2rayN 节点链接与 Base64 订阅
+shoes-ctl update   # 直接检查并更新脚本与核心
+shoes-ctl status   # 查看服务状态与最近日志
+shoes-ctl restart  # 校验配置并重启服务
+```
 
 ### 脚本核心能力
 

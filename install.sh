@@ -21,6 +21,10 @@
 
 set -eu
 
+# ---- 脚本版本与更新源 ----
+SCRIPT_VERSION="1.1.0"
+SHOES_SCRIPT_URL="${SHOES_SCRIPT_URL:-https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh}"
+
 # ---- 可通过环境变量覆盖的默认参数 ----
 SHOES_REPO="${SHOES_REPO:-cfal/shoes}"
 SHOES_VERSION="${SHOES_VERSION:-latest}"
@@ -30,6 +34,7 @@ SHOES_BIN="${SHOES_BIN:-/usr/local/bin/shoes}"
 SHOES_CTL="${SHOES_CTL:-/usr/local/bin/shoes-ctl}"
 SHOES_CONF_DIR="${SHOES_CONF_DIR:-/etc/shoes}"
 SHOES_CONF_FILE="${SHOES_CONF_DIR}/config.yaml"
+SHOES_STATE_FILE="${SHOES_CONF_DIR}/state.env"
 SHOES_CERT_DIR="${SHOES_CONF_DIR}/certs"
 SHOES_STATE_DIR="${SHOES_STATE_DIR:-/var/lib/shoes}"
 SHOES_LOG_DIR="${SHOES_LOG_DIR:-/var/log/shoes}"
@@ -189,7 +194,7 @@ ask_yn() {
             printf '%s [y/N]: ' "$_yn_prompt"
         fi
         read_line _yn_ans
-        [ -z "$_yn_ans" ] && _yn_ans="$_yn_default"
+        if [ -z "$_yn_ans" ]; then _yn_ans="$_yn_default"; fi
         case "$_yn_ans" in
             [Yy]|[Yy][Ee][Ss]) return 0 ;;
             [Nn]|[Nn][Oo])     return 1 ;;
@@ -211,6 +216,85 @@ yaml_quote() {
     # 转义反斜杠和双引号并包裹在双引号内
     _yq_esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
     printf '"%s"' "$_yq_esc"
+}
+
+shell_quote() {
+    # POSIX 单引号安全转义，用于持久化 state.env
+    _sq_esc=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$_sq_esc"
+}
+
+recompute_needs_cert() {
+    NEEDS_CERT=0
+    if [ "$ENABLE_ANYTLS" -eq 1 ] || [ "$ENABLE_HY2" -eq 1 ]; then
+        NEEDS_CERT=1
+    fi
+    if [ "$ENABLE_VLESS_WS" -eq 1 ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ]; then
+        NEEDS_CERT=1
+    fi
+    return 0
+}
+
+rebuild_reserved_ports() {
+    _rrp_exclude="${1-}"
+    USED_TCP_PORTS=""
+    USED_UDP_PORTS=""
+    if [ "$ENABLE_VLESS_WS" -eq 1 ] && [ "$_rrp_exclude" != "vless_ws" ] && [ -n "$VLESS_WS_PORT" ]; then
+        reserve_port "tcp" "$VLESS_WS_PORT"
+    fi
+    if [ "$ENABLE_ANYTLS" -eq 1 ] && [ "$_rrp_exclude" != "anytls" ] && [ -n "$ANYTLS_PORT" ]; then
+        reserve_port "tcp" "$ANYTLS_PORT"
+    fi
+    if [ "$ENABLE_REALITY" -eq 1 ] && [ "$_rrp_exclude" != "reality" ] && [ -n "$REALITY_PORT" ]; then
+        reserve_port "tcp" "$REALITY_PORT"
+    fi
+    if [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "http01" ] && [ "$_rrp_exclude" != "acme_http" ] && [ -n "$ACME_HTTP_PORT" ]; then
+        reserve_port "tcp" "$ACME_HTTP_PORT"
+    fi
+    if [ "$ENABLE_HY2" -eq 1 ] && [ "$_rrp_exclude" != "hy2" ] && [ -n "$HY2_PORT" ]; then
+        reserve_port "udp" "$HY2_PORT"
+    fi
+    return 0
+}
+
+save_state() {
+    _ss_out="${1:-$SHOES_STATE_FILE}"
+    mkdir -p "$(dirname "$_ss_out")"
+    _ss_tmp="${_ss_out}.tmp"
+    {
+        printf '# shoes setup persisted state (script v%s)\n' "$SCRIPT_VERSION"
+        for _ss_k in \
+            BIND_MODE DEFAULT_PUBLIC_IP \
+            ENABLE_VLESS_WS ENABLE_ANYTLS ENABLE_HY2 ENABLE_REALITY \
+            VLESS_WS_ORIGIN_TLS VLESS_WS_EDGE_TLS VLESS_WS_DOMAIN VLESS_WS_CONNECT_HOST \
+            VLESS_WS_PORT VLESS_WS_EDGE_PORT VLESS_WS_PATH VLESS_WS_UUID \
+            NEEDS_CERT CERT_TYPE CERT_DOMAIN CERT_TRUST_DIRECT CERT_PATH KEY_PATH \
+            ACME_DOMAINS ACME_DIR_URL ACME_ENV_TAG ACME_TOS_URL ACME_EMAIL \
+            ACME_CHALLENGE ACME_HTTP_PORT ACME_STATE_DIR \
+            ANYTLS_PORT ANYTLS_PASSWORD ANYTLS_CONNECT_HOST \
+            HY2_PORT HY2_PASSWORD HY2_CONNECT_HOST \
+            REALITY_PORT REALITY_SNI REALITY_DEST REALITY_PRIV_KEY REALITY_PUB_KEY \
+            REALITY_SHORT_ID REALITY_UUID REALITY_VISION REALITY_CONNECT_HOST \
+            NODE_PREFIX
+        do
+            eval "_ss_v=\${${_ss_k}-}"
+            printf '%s=%s\n' "$_ss_k" "$(shell_quote "$_ss_v")"
+        done
+    } > "$_ss_tmp"
+    chmod 600 "$_ss_tmp"
+    mv -f "$_ss_tmp" "$_ss_out"
+    return 0
+}
+
+load_state() {
+    _ls_file="${1:-$SHOES_STATE_FILE}"
+    if [ ! -r "$_ls_file" ]; then
+        return 1
+    fi
+    # shellcheck disable=SC1090
+    . "$_ls_file"
+    recompute_needs_cert
+    return 0
 }
 
 urlencode() {
@@ -380,7 +464,7 @@ detect_os() {
     OS_ID=$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release)
     _os_like=$(awk -F= '/^ID_LIKE=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release)
     OS_PRETTY=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/, "", $2); print $2; exit}' /etc/os-release)
-    [ -z "$OS_PRETTY" ] && OS_PRETTY="$OS_ID"
+    if [ -z "$OS_PRETTY" ]; then OS_PRETTY="$OS_ID"; fi
 
     case "$OS_ID" in
         alpine)
@@ -512,8 +596,13 @@ detect_public_ips() {
         warn "未能自动探测到公网 IP，稍后请在连接地址处手动填写。"
     fi
 
-    [ -n "$PUBLIC_IPV4" ] && ok "公网 IPv4: ${PUBLIC_IPV4}"
-    [ -n "$PUBLIC_IPV6" ] && ok "公网 IPv6: ${PUBLIC_IPV6}"
+    if [ -n "$PUBLIC_IPV4" ]; then
+        ok "公网 IPv4: ${PUBLIC_IPV4}"
+    fi
+    if [ -n "$PUBLIC_IPV6" ]; then
+        ok "公网 IPv6: ${PUBLIC_IPV6}"
+    fi
+    return 0
 }
 
 check_clock_hint() {
@@ -594,7 +683,9 @@ install_shoes_binary() {
 
     # 保留许可证和第三方依赖声明 (遵循 shoes 分发要求)
     for _doc in LICENSE THIRD_PARTY_NOTICES.md; do
-        [ -f "${_tmp_dir}/${_doc}" ] && cp -f "${_tmp_dir}/${_doc}" "${SHOES_DOC_DIR}/"
+        if [ -f "${_tmp_dir}/${_doc}" ]; then
+            cp -f "${_tmp_dir}/${_doc}" "${SHOES_DOC_DIR}/"
+        fi
     done
     if [ -d "${_tmp_dir}/licenses" ]; then
         rm -rf "${SHOES_DOC_DIR}/licenses"
@@ -615,16 +706,24 @@ port_in_use_os() {
     _piu_port="$2"
     if command -v ss >/dev/null 2>&1; then
         if [ "$_piu_proto" = "tcp" ]; then
-            ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$" && return 0
+            if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$"; then
+                return 0
+            fi
         else
-            ss -H -lun 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$" && return 0
+            if ss -H -lun 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$"; then
+                return 0
+            fi
         fi
         return 1
     elif command -v netstat >/dev/null 2>&1; then
         if [ "$_piu_proto" = "tcp" ]; then
-            netstat -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$" && return 0
+            if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$"; then
+                return 0
+            fi
         else
-            netstat -lun 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$" && return 0
+            if netstat -lun 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${_piu_port}$"; then
+                return 0
+            fi
         fi
         return 1
     fi
@@ -818,45 +917,18 @@ select_protocols() {
 
     # 若选中 VLESS+WS，提前确认回源是否使用 TLS (决定是否需要证书)
     if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
-        printf '\n'
-        info "VLESS + WS (Cloudflare) 回源加密模式:"
-        printf '  1) WSS (TLS 回源, 推荐) - 适配 CF SSL/TLS: Full(自签) 或 Full Strict(域名证书)\n'
-        printf '  2) WS  (明文 HTTP 回源)  - 无需证书, 适配 CF SSL/TLS: Flexible 或纯 HTTP 端口\n'
-        while :; do
-            ask "请选择 VLESS + WS 回源模式 (1/2)" "1" _ws_tls_mode
-            case "$_ws_tls_mode" in
-                1) VLESS_WS_ORIGIN_TLS=1; VLESS_WS_EDGE_TLS=1; break ;;
-                2)
-                    VLESS_WS_ORIGIN_TLS=0
-                    if ask_yn "v2rayN 客户端连接 Cloudflare 边缘时使用 HTTPS/TLS (443 等, 对应 CF Flexible) 吗？(选 n 则使用明文 HTTP 端口)" "Y"; then
-                        VLESS_WS_EDGE_TLS=1
-                    else
-                        VLESS_WS_EDGE_TLS=0
-                    fi
-                    break
-                    ;;
-                *) warn "请输入 1 或 2。" ;;
-            esac
-        done
+        configure_vless_ws_mode
     fi
 
-    NEEDS_CERT=0
-    if [ "$ENABLE_ANYTLS" -eq 1 ] || [ "$ENABLE_HY2" -eq 1 ]; then
-        NEEDS_CERT=1
-    fi
-    if [ "$ENABLE_VLESS_WS" -eq 1 ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ]; then
-        NEEDS_CERT=1
-    fi
+    recompute_needs_cert
 
     printf '\n'
-    ok "已选协议: $(
-        _s=""
-        [ "$ENABLE_VLESS_WS" -eq 1 ] && _s="${_s}VLESS+WS(CF) "
-        [ "$ENABLE_ANYTLS" -eq 1 ]   && _s="${_s}AnyTLS "
-        [ "$ENABLE_HY2" -eq 1 ]      && _s="${_s}Hysteria2 "
-        [ "$ENABLE_REALITY" -eq 1 ]  && _s="${_s}VLESS+Reality "
-        printf '%s' "$_s"
-    )"
+    _sel_names=""
+    if [ "$ENABLE_VLESS_WS" -eq 1 ]; then _sel_names="${_sel_names}VLESS+WS(CF) "; fi
+    if [ "$ENABLE_ANYTLS" -eq 1 ];   then _sel_names="${_sel_names}AnyTLS "; fi
+    if [ "$ENABLE_HY2" -eq 1 ];      then _sel_names="${_sel_names}Hysteria2 "; fi
+    if [ "$ENABLE_REALITY" -eq 1 ];  then _sel_names="${_sel_names}VLESS+Reality "; fi
+    ok "已选协议: ${_sel_names}"
 }
 
 # ---- 3. 证书配置 (严格依据 shoes certificate_source 文档) ----
@@ -912,7 +984,7 @@ read_pem_from_user() {
     : > "$_rpu_tmp"
     while :; do
         read_line _rpu_line
-        [ "$_rpu_line" = "EOF" ] && break
+        if [ "$_rpu_line" = "EOF" ]; then break; fi
         printf '%s\n' "$_rpu_line" >> "$_rpu_tmp"
     done
     if ! grep -q "BEGIN " "$_rpu_tmp"; then
@@ -953,11 +1025,14 @@ CN = ${_gsc_sni}
 [v3_ext]
 subjectAltName = DNS:${_gsc_sni}
 EOF
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
         -sha256 -days 3650 -nodes \
         -keyout "$_gsc_key" -out "$_gsc_cert" \
-        -config "$_gsc_cfg" >/dev/null 2>&1
-    _gsc_rc=$?
+        -config "$_gsc_cfg" >/dev/null 2>&1; then
+        _gsc_rc=0
+    else
+        _gsc_rc=$?
+    fi
     rm -f "$_gsc_cfg"
     [ "$_gsc_rc" -eq 0 ] || die "生成自签名证书失败。"
     chmod 644 "$_gsc_cert"
@@ -1204,153 +1279,245 @@ prompt_direct_host() {
     done
 }
 
-configure_protocols() {
-    section "步骤 3/4: 配置各协议参数与开放端口"
+configure_vless_ws_mode() {
+    printf '\n'
+    info "VLESS + WS (Cloudflare) 回源加密模式:"
+    printf '  1) WSS (TLS 回源, 推荐) - 适配 CF SSL/TLS: Full(自签) 或 Full Strict(域名证书)\n'
+    printf '  2) WS  (明文 HTTP 回源)  - 无需证书, 适配 CF SSL/TLS: Flexible 或纯 HTTP 端口\n'
+    while :; do
+        ask "请选择 VLESS + WS 回源模式 (1/2)" "1" _ws_tls_mode
+        case "$_ws_tls_mode" in
+            1) VLESS_WS_ORIGIN_TLS=1; VLESS_WS_EDGE_TLS=1; break ;;
+            2)
+                VLESS_WS_ORIGIN_TLS=0
+                if ask_yn "v2rayN 客户端连接 Cloudflare 边缘时使用 HTTPS/TLS (443 等, 对应 CF Flexible) 吗？(选 n 则使用明文 HTTP 端口)" "Y"; then
+                    VLESS_WS_EDGE_TLS=1
+                else
+                    VLESS_WS_EDGE_TLS=0
+                fi
+                break
+                ;;
+            *) warn "请输入 1 或 2。" ;;
+        esac
+    done
+    return 0
+}
 
-    # 1) VLESS + WS (CF)
-    if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
-        printf '\n'
-        info ">>> 配置协议: VLESS + WebSocket (Cloudflare CDN)"
-        _ws_dom_default=""
+configure_vless_ws_port_only() {
+    if [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ]; then
+        _cf_pool="$CF_HTTPS_PORTS"
+        _cf_def_port="${VLESS_WS_PORT:-8443}"
+        if [ "$ACME_CHALLENGE" = "tls_alpn01" ] && [ -z "$VLESS_WS_PORT" ]; then
+            _cf_def_port="443"
+        fi
+    else
+        _cf_pool="$CF_HTTP_PORTS"
+        _cf_def_port="${VLESS_WS_PORT:-8080}"
+    fi
+
+    prompt_port "VLESS+WS(CF)" "tcp" VLESS_WS_PORT "$_cf_pool" "$_cf_def_port"
+
+    # 计算客户端连接 CF 边缘端口
+    if [ "$VLESS_WS_ORIGIN_TLS" -eq 0 ] && [ "$VLESS_WS_EDGE_TLS" -eq 1 ]; then
+        ask "请输入客户端连接 Cloudflare 的外部 HTTPS 端口 (Flexible 模式通常为 443)" "${VLESS_WS_EDGE_PORT:-443}" VLESS_WS_EDGE_PORT
+        while ! is_valid_port "$VLESS_WS_EDGE_PORT"; do
+            ask "端口无效，请重新输入 (如 443)" "443" VLESS_WS_EDGE_PORT
+        done
+    elif word_in_list "$VLESS_WS_PORT" "$_cf_pool"; then
+        VLESS_WS_EDGE_PORT="$VLESS_WS_PORT"
+    else
+        warn "端口 ${VLESS_WS_PORT} 不在 Cloudflare 免费版原生代理端口列表 (${_cf_pool}) 中！"
+        warn "请在 Cloudflare 控制台配置 Origin Rule，将外部边缘端口转发至源站端口 ${VLESS_WS_PORT}。"
+        _edge_def="443"
+        if [ "$VLESS_WS_EDGE_TLS" -eq 0 ]; then
+            _edge_def="80"
+        fi
+        ask "请输入订阅链接中客户端连接 Cloudflare 的外部端口" "$_edge_def" VLESS_WS_EDGE_PORT
+        while ! is_valid_port "$VLESS_WS_EDGE_PORT"; do
+            ask "端口无效，请重新输入" "$_edge_def" VLESS_WS_EDGE_PORT
+        done
+    fi
+    return 0
+}
+
+configure_single_vless_ws() {
+    _skip_port="${1:-0}"
+    printf '\n'
+    info ">>> 配置协议: VLESS + WebSocket (Cloudflare CDN)"
+    _ws_dom_default="$VLESS_WS_DOMAIN"
+    if [ -z "$_ws_dom_default" ]; then
         if [ "$CERT_TYPE" = "acme" ] || [ "$CERT_TYPE" = "files" ]; then
             _ws_dom_default="$CERT_DOMAIN"
         fi
-        while :; do
-            ask "请输入绑定到 Cloudflare CDN 的域名 (Host / SNI，例如: ws.example.com)" "$_ws_dom_default" _ws_dom
-            _ws_dom=$(to_lower "$(trim_ws "$_ws_dom")")
-            if is_valid_domain "$_ws_dom"; then
-                VLESS_WS_DOMAIN="$_ws_dom"
-                break
-            fi
-            warn "请输入合法域名。"
-        done
-
-        # 若采用内置 ACME 且 CF 域名与主证书域名不同，询问是否纳入多域名 SAN
-        if [ "$CERT_TYPE" = "acme" ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ] && [ "$VLESS_WS_DOMAIN" != "$CERT_DOMAIN" ]; then
-            warn "检测到 CF 域名 (${VLESS_WS_DOMAIN}) 与 ACME 证书域名 (${CERT_DOMAIN}) 不同。"
-            if ask_yn "是否将 ${VLESS_WS_DOMAIN} 也加入同一份 ACME 证书域名列表？(需该域名 HTTP-01 可达；选 n 则在 CF 端需用 Full 非严格模式)" "N"; then
-                ACME_DOMAINS="${ACME_DOMAINS} ${VLESS_WS_DOMAIN}"
-            fi
+    fi
+    while :; do
+        ask "请输入绑定到 Cloudflare CDN 的域名 (Host / SNI，例如: ws.example.com)" "$_ws_dom_default" _ws_dom
+        _ws_dom=$(to_lower "$(trim_ws "$_ws_dom")")
+        if is_valid_domain "$_ws_dom"; then
+            VLESS_WS_DOMAIN="$_ws_dom"
+            break
         fi
+        warn "请输入合法域名。"
+    done
 
-        ask "可选: Cloudflare 优选 IP 或优选域名 (留空则直接连接 ${VLESS_WS_DOMAIN})" "" _ws_cf_ip
-        _ws_cf_ip=$(trim_ws "$_ws_cf_ip")
-        if [ -n "$_ws_cf_ip" ]; then
-            VLESS_WS_CONNECT_HOST="$_ws_cf_ip"
-        else
-            VLESS_WS_CONNECT_HOST="$VLESS_WS_DOMAIN"
+    # 若采用内置 ACME 且 CF 域名与主证书域名不同，询问是否纳入多域名 SAN
+    if [ "$CERT_TYPE" = "acme" ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ] && [ "$VLESS_WS_DOMAIN" != "$CERT_DOMAIN" ] && ! word_in_list "$VLESS_WS_DOMAIN" "$ACME_DOMAINS"; then
+        warn "检测到 CF 域名 (${VLESS_WS_DOMAIN}) 与 ACME 证书域名 (${CERT_DOMAIN}) 不同。"
+        if ask_yn "是否将 ${VLESS_WS_DOMAIN} 也加入同一份 ACME 证书域名列表？(需该域名 HTTP-01 可达；选 n 则在 CF 端需用 Full 非严格模式)" "N"; then
+            ACME_DOMAINS="${ACME_DOMAINS} ${VLESS_WS_DOMAIN}"
         fi
-
-        _def_path="/ws-$(rand_hex 4)"
-        ask "请输入 WebSocket 路径 (必须以 / 开头)" "$_def_path" VLESS_WS_PATH
-        case "$VLESS_WS_PATH" in
-            /*) ;;
-            *)  VLESS_WS_PATH="/${VLESS_WS_PATH}" ;;
-        esac
-
-        if [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ]; then
-            _cf_pool="$CF_HTTPS_PORTS"
-            _cf_def_port="8443"
-            [ "$ACME_CHALLENGE" = "tls_alpn01" ] && _cf_def_port="443"
-        else
-            _cf_pool="$CF_HTTP_PORTS"
-            _cf_def_port="8080"
-        fi
-
-        prompt_port "VLESS+WS(CF)" "tcp" VLESS_WS_PORT "$_cf_pool" "$_cf_def_port"
-
-        # 计算客户端连接 CF 边缘端口
-        if [ "$VLESS_WS_ORIGIN_TLS" -eq 0 ] && [ "$VLESS_WS_EDGE_TLS" -eq 1 ]; then
-            # CF Flexible 模式: 源站 HTTP，客户端连 CF HTTPS 端口
-            ask "请输入客户端连接 Cloudflare 的外部 HTTPS 端口 (Flexible 模式通常为 443)" "443" VLESS_WS_EDGE_PORT
-            while ! is_valid_port "$VLESS_WS_EDGE_PORT"; do
-                ask "端口无效，请重新输入 (如 443)" "443" VLESS_WS_EDGE_PORT
-            done
-        elif word_in_list "$VLESS_WS_PORT" "$_cf_pool"; then
-            VLESS_WS_EDGE_PORT="$VLESS_WS_PORT"
-        else
-            warn "端口 ${VLESS_WS_PORT} 不在 Cloudflare 免费版原生代理端口列表 (${_cf_pool}) 中！"
-            warn "请在 Cloudflare 控制台配置 Origin Rule，将外部边缘端口转发至源站端口 ${VLESS_WS_PORT}。"
-            _edge_def="443"
-            [ "$VLESS_WS_EDGE_TLS" -eq 0 ] && _edge_def="80"
-            ask "请输入订阅链接中客户端连接 Cloudflare 的外部端口" "$_edge_def" VLESS_WS_EDGE_PORT
-            while ! is_valid_port "$VLESS_WS_EDGE_PORT"; do
-                ask "端口无效，请重新输入" "$_edge_def" VLESS_WS_EDGE_PORT
-            done
-        fi
-
-        _def_uuid=$(gen_uuid)
-        ask "请输入 VLESS+WS 用户 UUID (回车使用自动生成)" "$_def_uuid" VLESS_WS_UUID
     fi
 
-    # 2) AnyTLS
-    if [ "$ENABLE_ANYTLS" -eq 1 ]; then
-        printf '\n'
-        info ">>> 配置协议: AnyTLS (基于 TLS，直连 VPS)"
-        _any_suggest=""
-        if [ "$ACME_CHALLENGE" = "tls_alpn01" ] && ! port_is_reserved "tcp" "443"; then
+    _cf_ip_def=""
+    if [ -n "$VLESS_WS_CONNECT_HOST" ] && [ "$VLESS_WS_CONNECT_HOST" != "$VLESS_WS_DOMAIN" ]; then
+        _cf_ip_def="$VLESS_WS_CONNECT_HOST"
+    fi
+    ask "可选: Cloudflare 优选 IP 或优选域名 (留空则直接连接 ${VLESS_WS_DOMAIN})" "$_cf_ip_def" _ws_cf_ip
+    _ws_cf_ip=$(trim_ws "$_ws_cf_ip")
+    if [ -n "$_ws_cf_ip" ]; then
+        VLESS_WS_CONNECT_HOST="$_ws_cf_ip"
+    else
+        VLESS_WS_CONNECT_HOST="$VLESS_WS_DOMAIN"
+    fi
+
+    _def_path="$VLESS_WS_PATH"
+    if [ -z "$_def_path" ]; then
+        _def_path="/ws-$(rand_hex 4)"
+    fi
+    ask "请输入 WebSocket 路径 (必须以 / 开头)" "$_def_path" VLESS_WS_PATH
+    case "$VLESS_WS_PATH" in
+        /*) ;;
+        *)  VLESS_WS_PATH="/${VLESS_WS_PATH}" ;;
+    esac
+
+    if [ "$_skip_port" -eq 0 ]; then
+        configure_vless_ws_port_only
+    fi
+
+    _def_uuid="$VLESS_WS_UUID"
+    if [ -z "$_def_uuid" ]; then
+        _def_uuid=$(gen_uuid)
+    fi
+    ask "请输入 VLESS+WS 用户 UUID (回车使用默认)" "$_def_uuid" VLESS_WS_UUID
+    return 0
+}
+
+configure_single_anytls() {
+    _skip_port="${1:-0}"
+    printf '\n'
+    info ">>> 配置协议: AnyTLS (基于 TLS，直连 VPS)"
+    if [ "$_skip_port" -eq 0 ]; then
+        _any_suggest="$ANYTLS_PORT"
+        if [ -z "$_any_suggest" ] && [ "$ACME_CHALLENGE" = "tls_alpn01" ] && ! port_is_reserved "tcp" "443"; then
             _any_suggest="443"
         fi
         prompt_port "AnyTLS" "tcp" ANYTLS_PORT "" "$_any_suggest"
+    fi
+    _def_any_pw="$ANYTLS_PASSWORD"
+    if [ -z "$_def_any_pw" ]; then
         _def_any_pw=$(rand_password 24)
-        ask "请输入 AnyTLS 连接密码 (回车使用随机强密码)" "$_def_any_pw" ANYTLS_PASSWORD
-        prompt_direct_host "AnyTLS" ANYTLS_CONNECT_HOST 1
     fi
+    ask "请输入 AnyTLS 连接密码 (回车使用默认)" "$_def_any_pw" ANYTLS_PASSWORD
+    prompt_direct_host "AnyTLS" ANYTLS_CONNECT_HOST 1
+    return 0
+}
 
-    # 3) Hysteria2
-    if [ "$ENABLE_HY2" -eq 1 ]; then
-        printf '\n'
-        info ">>> 配置协议: Hysteria2 (QUIC/UDP，直连 VPS)"
-        info "提示: Hysteria2 使用 UDP，可与 TCP 协议使用相同端口号，也可独立随机/指定。"
-        prompt_port "Hysteria2" "udp" HY2_PORT "" ""
+configure_single_hysteria2() {
+    _skip_port="${1:-0}"
+    printf '\n'
+    info ">>> 配置协议: Hysteria2 (QUIC/UDP，直连 VPS)"
+    info "提示: Hysteria2 使用 UDP，可与 TCP 协议使用相同端口号，也可独立随机/指定。"
+    if [ "$_skip_port" -eq 0 ]; then
+        prompt_port "Hysteria2" "udp" HY2_PORT "" "$HY2_PORT"
+    fi
+    _def_hy2_pw="$HY2_PASSWORD"
+    if [ -z "$_def_hy2_pw" ]; then
         _def_hy2_pw=$(rand_password 24)
-        ask "请输入 Hysteria2 连接密码 (回车使用随机强密码)" "$_def_hy2_pw" HY2_PASSWORD
-        prompt_direct_host "Hysteria2" HY2_CONNECT_HOST 1
     fi
+    ask "请输入 Hysteria2 连接密码 (回车使用默认)" "$_def_hy2_pw" HY2_PASSWORD
+    prompt_direct_host "Hysteria2" HY2_CONNECT_HOST 1
+    return 0
+}
 
-    # 4) VLESS + Reality (+ Vision)
-    if [ "$ENABLE_REALITY" -eq 1 ]; then
-        printf '\n'
-        info ">>> 配置协议: VLESS + Reality (无需域名和证书，直连 VPS)"
-        _real_suggest=""
-        if ! port_is_reserved "tcp" "443" && ! port_in_use_os "tcp" "443"; then
+configure_single_reality() {
+    _skip_port="${1:-0}"
+    printf '\n'
+    info ">>> 配置协议: VLESS + Reality (无需域名和证书，直连 VPS)"
+    if [ "$_skip_port" -eq 0 ]; then
+        _real_suggest="$REALITY_PORT"
+        if [ -z "$_real_suggest" ] && ! port_is_reserved "tcp" "443" && ! port_in_use_os "tcp" "443"; then
             _real_suggest="443"
         fi
         prompt_port "VLESS+Reality" "tcp" REALITY_PORT "" "$_real_suggest"
+    fi
 
-        printf '常见 TLS 1.3 + X25519/MLKEM768 伪装目标参考:\n'
-        printf '  www.microsoft.com | learn.microsoft.com | www.apple.com | addons.mozilla.org | www.cloudflare.com\n'
-        while :; do
-            ask "请输入 Reality 伪装目标域名 (SNI / dest 主机)" "www.microsoft.com" _rsni
-            _rsni=$(to_lower "$(trim_ws "$_rsni")")
-            if is_valid_domain "$_rsni"; then
-                REALITY_SNI="$_rsni"
-                REALITY_DEST="${_rsni}:443"
-                break
-            fi
-            warn "请输入合法域名 (无需带 :443)。"
-        done
-
-        if ask_yn "是否启用 XTLS-Vision 流控 (推荐，对应客户端 flow=xtls-rprx-vision)？" "Y"; then
-            REALITY_VISION=1
-        else
-            REALITY_VISION=0
+    printf '常见 TLS 1.3 + X25519/MLKEM768 伪装目标参考:\n'
+    printf '  www.microsoft.com | learn.microsoft.com | www.apple.com | addons.mozilla.org | www.cloudflare.com\n'
+    while :; do
+        ask "请输入 Reality 伪装目标域名 (SNI / dest 主机)" "${REALITY_SNI:-www.microsoft.com}" _rsni
+        _rsni=$(to_lower "$(trim_ws "$_rsni")")
+        if is_valid_domain "$_rsni"; then
+            REALITY_SNI="$_rsni"
+            REALITY_DEST="${_rsni}:443"
+            break
         fi
+        warn "请输入合法域名 (无需带 :443)。"
+    done
 
+    _vis_def="Y"
+    if [ "$REALITY_VISION" -eq 0 ]; then _vis_def="N"; fi
+    if ask_yn "是否启用 XTLS-Vision 流控 (推荐，对应客户端 flow=xtls-rprx-vision)？" "$_vis_def"; then
+        REALITY_VISION=1
+    else
+        REALITY_VISION=0
+    fi
+
+    if [ -z "$REALITY_PRIV_KEY" ] || [ -z "$REALITY_PUB_KEY" ]; then
         gen_reality_keypair
         REALITY_SHORT_ID=$(rand_hex 8)
-        _def_r_uuid=$(gen_uuid)
-        ask "请输入 VLESS+Reality 用户 UUID (回车使用自动生成)" "$_def_r_uuid" REALITY_UUID
-        prompt_direct_host "VLESS+Reality" REALITY_CONNECT_HOST 0
-
         ok "已自动生成 Reality X25519 密钥对与 ShortID (${REALITY_SHORT_ID})。"
+    else
+        if ask_yn "是否重新生成 Reality X25519 密钥对与 ShortID (选 n 保留现有密钥)？" "N"; then
+            gen_reality_keypair
+            REALITY_SHORT_ID=$(rand_hex 8)
+            ok "已重新生成 Reality X25519 密钥对与 ShortID (${REALITY_SHORT_ID})。"
+        fi
+    fi
+
+    _def_r_uuid="$REALITY_UUID"
+    if [ -z "$_def_r_uuid" ]; then
+        _def_r_uuid=$(gen_uuid)
+    fi
+    ask "请输入 VLESS+Reality 用户 UUID (回车使用默认)" "$_def_r_uuid" REALITY_UUID
+    prompt_direct_host "VLESS+Reality" REALITY_CONNECT_HOST 0
+    return 0
+}
+
+configure_protocols() {
+    section "步骤 3/4: 配置各协议参数与开放端口"
+
+    if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
+        configure_single_vless_ws 0
+    fi
+    if [ "$ENABLE_ANYTLS" -eq 1 ]; then
+        configure_single_anytls 0
+    fi
+    if [ "$ENABLE_HY2" -eq 1 ]; then
+        configure_single_hysteria2 0
+    fi
+    if [ "$ENABLE_REALITY" -eq 1 ]; then
+        configure_single_reality 0
     fi
 
     # 校验 TLS-ALPN-01 是否确实存在监听在 443 的外层 TLS 节点
     if [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "tls_alpn01" ]; then
         _has_443=0
-        [ "$ENABLE_VLESS_WS" -eq 1 ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ] && [ "$VLESS_WS_PORT" = "443" ] && _has_443=1
-        [ "$ENABLE_ANYTLS" -eq 1 ] && [ "$ANYTLS_PORT" = "443" ] && _has_443=1
+        if [ "$ENABLE_VLESS_WS" -eq 1 ] && [ "$VLESS_WS_ORIGIN_TLS" -eq 1 ] && [ "$VLESS_WS_PORT" = "443" ]; then
+            _has_443=1
+        fi
+        if [ "$ENABLE_ANYTLS" -eq 1 ] && [ "$ANYTLS_PORT" = "443" ]; then
+            _has_443=1
+        fi
         if [ "$_has_443" -eq 0 ]; then
             warn "您选择了 ACME TLS-ALPN-01，但没有任何 TCP TLS 协议监听在 443 端口。请确保您已将公网 TCP 443 转发至对应的 shoes TLS 端口！"
         fi
@@ -1360,7 +1527,10 @@ configure_protocols() {
     _def_prefix=$(hostname -s 2>/dev/null || echo "shoes")
     ask "请输入 v2rayN 节点名称前缀" "$_def_prefix" NODE_PREFIX
     NODE_PREFIX=$(trim_ws "$NODE_PREFIX")
-    [ -z "$NODE_PREFIX" ] && NODE_PREFIX="shoes"
+    if [ -z "$NODE_PREFIX" ]; then
+        NODE_PREFIX="shoes"
+    fi
+    return 0
 }
 
 # ---- 5. 生成 shoes config.yaml ----
@@ -1624,11 +1794,11 @@ apply_sysctl_tuning() {
 configure_firewall() {
     _fw_tcp=""
     _fw_udp=""
-    [ "$ENABLE_VLESS_WS" -eq 1 ] && _fw_tcp="${_fw_tcp} ${VLESS_WS_PORT}"
-    [ "$ENABLE_ANYTLS" -eq 1 ]   && _fw_tcp="${_fw_tcp} ${ANYTLS_PORT}"
-    [ "$ENABLE_REALITY" -eq 1 ]  && _fw_tcp="${_fw_tcp} ${REALITY_PORT}"
-    [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "http01" ] && _fw_tcp="${_fw_tcp} ${ACME_HTTP_PORT}"
-    [ "$ENABLE_HY2" -eq 1 ]      && _fw_udp="${_fw_udp} ${HY2_PORT}"
+    if [ "$ENABLE_VLESS_WS" -eq 1 ]; then _fw_tcp="${_fw_tcp} ${VLESS_WS_PORT}"; fi
+    if [ "$ENABLE_ANYTLS" -eq 1 ];   then _fw_tcp="${_fw_tcp} ${ANYTLS_PORT}"; fi
+    if [ "$ENABLE_REALITY" -eq 1 ];  then _fw_tcp="${_fw_tcp} ${REALITY_PORT}"; fi
+    if [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "http01" ]; then _fw_tcp="${_fw_tcp} ${ACME_HTTP_PORT}"; fi
+    if [ "$ENABLE_HY2" -eq 1 ];      then _fw_udp="${_fw_udp} ${HY2_PORT}"; fi
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         if ask_yn "检测到 UFW 防火墙已启用，是否自动放行上述 TCP/UDP 端口？" "Y"; then
@@ -1678,7 +1848,7 @@ EOF
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload
             systemctl enable shoes >/dev/null 2>&1 || true
-            systemctl restart shoes
+            systemctl restart shoes || true
             sleep 2
             if systemctl is-active --quiet shoes; then
                 ok "systemd 服务 shoes 已启动并设为开机自启！"
@@ -1722,7 +1892,7 @@ EOF
         chmod 755 /etc/init.d/shoes
         if command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1; then
             rc-update add shoes default >/dev/null 2>&1 || true
-            rc-service shoes restart || rc-service shoes start
+            rc-service shoes restart || rc-service shoes start || true
             sleep 2
             if rc-service shoes status >/dev/null 2>&1; then
                 ok "OpenRC 服务 shoes 已启动并设为开机自启！"
@@ -1739,13 +1909,29 @@ EOF
 
 install_self_ctl() {
     # 将脚本复制到 /etc/shoes/install.sh 并创建 shoes-ctl 快捷管理命令
+    # 若通过 `curl ... | sh` 管道运行 ($0 非真实文件)，自动拉取脚本落地
+    mkdir -p "$SHOES_CONF_DIR" "$(dirname "$SHOES_CTL")"
     _self_path="$0"
-    if [ -f "$_self_path" ] && [ "$_self_path" != "${SHOES_CONF_DIR}/install.sh" ]; then
-        cp -f "$_self_path" "${SHOES_CONF_DIR}/install.sh"
-        chmod 700 "${SHOES_CONF_DIR}/install.sh"
-        ln -sf "${SHOES_CONF_DIR}/install.sh" "$SHOES_CTL"
-        ok "已安装管理快捷命令: shoes-ctl (随时输入 shoes-ctl 查看订阅/管理服务)"
+    _dest_script="${SHOES_CONF_DIR}/install.sh"
+    if [ -f "$_self_path" ]; then
+        cp -f "$_self_path" "${_dest_script}.tmp"
+        chmod 700 "${_dest_script}.tmp"
+        mv -f "${_dest_script}.tmp" "$_dest_script"
+        ln -sf "$_dest_script" "$SHOES_CTL"
+        ok "已安装管理指令: shoes-ctl (随时输入 shoes-ctl 打开管理菜单)"
+    elif command -v curl >/dev/null 2>&1; then
+        if curl -fsSL --max-time 20 "$SHOES_SCRIPT_URL" -o "${_dest_script}.tmp" 2>/dev/null \
+            && sh -n "${_dest_script}.tmp" 2>/dev/null; then
+            chmod 700 "${_dest_script}.tmp"
+            mv -f "${_dest_script}.tmp" "$_dest_script"
+            ln -sf "$_dest_script" "$SHOES_CTL"
+            ok "已自动拉取并安装管理指令: shoes-ctl (随时输入 shoes-ctl 打开管理菜单)"
+        else
+            rm -f "${_dest_script}.tmp"
+            warn "无法自动保存管理脚本，请手动下载 install.sh 后运行以启用 shoes-ctl。"
+        fi
     fi
+    return 0
 }
 
 # ---- 7. 生成 v2rayN 节点链接与 Base64 订阅 ----
@@ -1755,7 +1941,9 @@ generate_subscriptions() {
     _sum_out="${3:-$SHOES_SUMMARY_FILE}"
 
     _direct_insecure=0
-    [ "$CERT_TRUST_DIRECT" -eq 0 ] && _direct_insecure=1
+    if [ "$CERT_TRUST_DIRECT" -eq 0 ]; then
+        _direct_insecure=1
+    fi
 
     : > "$_nodes_out"
 
@@ -1823,24 +2011,24 @@ generate_subscriptions() {
         printf '配置文件: %s\n' "$SHOES_CONF_FILE"
         printf '日志文件: %s/shoes.log\n' "$SHOES_LOG_DIR"
         printf '证书类型: %s' "$CERT_TYPE"
-        [ -n "$CERT_DOMAIN" ] && printf ' (SNI/域名: %s)' "$CERT_DOMAIN"
+        if [ -n "$CERT_DOMAIN" ]; then printf ' (SNI/域名: %s)' "$CERT_DOMAIN"; fi
         printf '\n\n'
 
         printf '%s\n' '--- 需放行端口清单 (本地防火墙 + 云厂商安全组) ---'
-        [ "$ENABLE_VLESS_WS" -eq 1 ] && printf '  - TCP %-5s : VLESS + WS (CF)\n' "$VLESS_WS_PORT"
-        [ "$ENABLE_ANYTLS" -eq 1 ]   && printf '  - TCP %-5s : AnyTLS\n' "$ANYTLS_PORT"
-        [ "$ENABLE_HY2" -eq 1 ]      && printf '  - UDP %-5s : Hysteria2 (QUIC)\n' "$HY2_PORT"
-        [ "$ENABLE_REALITY" -eq 1 ]  && printf '  - TCP %-5s : VLESS + Reality\n' "$REALITY_PORT"
+        if [ "$ENABLE_VLESS_WS" -eq 1 ]; then printf '  - TCP %-5s : VLESS + WS (CF)\n' "$VLESS_WS_PORT"; fi
+        if [ "$ENABLE_ANYTLS" -eq 1 ];   then printf '  - TCP %-5s : AnyTLS\n' "$ANYTLS_PORT"; fi
+        if [ "$ENABLE_HY2" -eq 1 ];      then printf '  - UDP %-5s : Hysteria2 (QUIC)\n' "$HY2_PORT"; fi
+        if [ "$ENABLE_REALITY" -eq 1 ];  then printf '  - TCP %-5s : VLESS + Reality\n' "$REALITY_PORT"; fi
         if [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "http01" ]; then
             printf '  - TCP %-5s : ACME HTTP-01 证书签发/续期\n' "$ACME_HTTP_PORT"
         fi
         printf '\n'
 
         printf '%s\n' '--- v2rayN 单个节点分享链接 (可直接全选复制，在 v2rayN 按 Ctrl+V 导入) ---'
-        [ -n "$_link_ws" ]      && printf '[VLESS+WS+CF]\n%s\n\n' "$_link_ws"
-        [ -n "$_link_anytls" ]  && printf '[AnyTLS]\n%s\n\n' "$_link_anytls"
-        [ -n "$_link_hy2" ]     && printf '[Hysteria2]\n%s\n\n' "$_link_hy2"
-        [ -n "$_link_reality" ] && printf '[VLESS+Reality]\n%s\n\n' "$_link_reality"
+        if [ -n "$_link_ws" ];      then printf '[VLESS+WS+CF]\n%s\n\n' "$_link_ws"; fi
+        if [ -n "$_link_anytls" ];  then printf '[AnyTLS]\n%s\n\n' "$_link_anytls"; fi
+        if [ -n "$_link_hy2" ];     then printf '[Hysteria2]\n%s\n\n' "$_link_hy2"; fi
+        if [ -n "$_link_reality" ]; then printf '[VLESS+Reality]\n%s\n\n' "$_link_reality"; fi
 
         printf '%s\n' '--- v2rayN Base64 合并订阅内容 (也可直接复制导入或托管为订阅文件) ---'
         printf '%s\n\n' "$_sub_b64"
@@ -1880,7 +2068,392 @@ show_summary() {
     fi
 }
 
-# ---- 8. 管理菜单 (二次运行时出现) ----
+# ---- 8. 管理菜单与配置修改 (shoes-ctl) ----
+ensure_state_loaded() {
+    if load_state "$SHOES_STATE_FILE"; then
+        if [ -z "$DEFAULT_PUBLIC_IP" ]; then
+            detect_public_ips
+        fi
+        detect_bind_mode
+        return 0
+    fi
+    warn "未找到参数状态文件 (${SHOES_STATE_FILE}，可能是旧版本脚本部署)。"
+    if ask_yn "是否立即运行完整配置向导以生成并保存状态文件？" "Y"; then
+        USED_TCP_PORTS=""
+        USED_UDP_PORTS=""
+        run_full_config_wizard
+    fi
+    return 1
+}
+
+apply_and_refresh_config() {
+    _arc_sysctl="${1:-0}"
+    recompute_needs_cert
+    write_and_validate_config
+    if [ "$_arc_sysctl" -eq 1 ]; then
+        apply_sysctl_tuning
+    fi
+    configure_firewall
+    setup_service
+    save_state "$SHOES_STATE_FILE"
+    generate_subscriptions "$SHOES_NODES_FILE" "$SHOES_SUB_FILE" "$SHOES_SUMMARY_FILE"
+    printf '\n'
+    show_summary
+    return 0
+}
+
+menu_configure_other_protocols() {
+    if ! ensure_state_loaded; then
+        return 0
+    fi
+    while :; do
+        section "配置其他协议 (新增 / 停用协议，保留现有协议参数)"
+        _st_ws="未启用"
+        if [ "$ENABLE_VLESS_WS" -eq 1 ]; then _st_ws="已启用 (TCP ${VLESS_WS_PORT}, CF: ${VLESS_WS_DOMAIN})"; fi
+        _st_any="未启用"
+        if [ "$ENABLE_ANYTLS" -eq 1 ]; then _st_any="已启用 (TCP ${ANYTLS_PORT})"; fi
+        _st_hy2="未启用"
+        if [ "$ENABLE_HY2" -eq 1 ]; then _st_hy2="已启用 (UDP ${HY2_PORT})"; fi
+        _st_real="未启用"
+        if [ "$ENABLE_REALITY" -eq 1 ]; then _st_real="已启用 (TCP ${REALITY_PORT}, SNI: ${REALITY_SNI})"; fi
+
+        printf '  1) VLESS + WebSocket (CF) : %s\n' "$_st_ws"
+        printf '  2) AnyTLS                 : %s\n' "$_st_any"
+        printf '  3) Hysteria2 (Hy2)        : %s\n' "$_st_hy2"
+        printf '  4) VLESS + Reality        : %s\n' "$_st_real"
+        printf '  0) 返回主菜单\n'
+        printf '\n'
+        info "选择「未启用」的协议将新增配置并保留已有节点；选择「已启用」的协议可将其停用。"
+
+        ask "请选择协议编号 (0-4)" "0" _mp_act
+        case "$_mp_act" in
+            0) return 0 ;;
+            1)
+                if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
+                    if [ $(( ENABLE_ANYTLS + ENABLE_HY2 + ENABLE_REALITY )) -eq 0 ]; then
+                        warn "至少需要保留一个已启用的协议。"
+                        continue
+                    fi
+                    if ask_yn "确定要停用 VLESS + WS (CF) 吗？" "N"; then
+                        ENABLE_VLESS_WS=0
+                        apply_and_refresh_config 0
+                    fi
+                else
+                    rebuild_reserved_ports "vless_ws"
+                    configure_vless_ws_mode
+                    ENABLE_VLESS_WS=1
+                    recompute_needs_cert
+                    if [ "$NEEDS_CERT" -eq 1 ] && [ "$CERT_TYPE" = "none" ]; then
+                        configure_certificates
+                    fi
+                    configure_single_vless_ws 0
+                    apply_and_refresh_config 0
+                fi
+                ;;
+            2)
+                if [ "$ENABLE_ANYTLS" -eq 1 ]; then
+                    if [ $(( ENABLE_VLESS_WS + ENABLE_HY2 + ENABLE_REALITY )) -eq 0 ]; then
+                        warn "至少需要保留一个已启用的协议。"
+                        continue
+                    fi
+                    if ask_yn "确定要停用 AnyTLS 吗？" "N"; then
+                        ENABLE_ANYTLS=0
+                        apply_and_refresh_config 0
+                    fi
+                else
+                    rebuild_reserved_ports "anytls"
+                    ENABLE_ANYTLS=1
+                    recompute_needs_cert
+                    if [ "$NEEDS_CERT" -eq 1 ] && [ "$CERT_TYPE" = "none" ]; then
+                        configure_certificates
+                    fi
+                    configure_single_anytls 0
+                    apply_and_refresh_config 0
+                fi
+                ;;
+            3)
+                if [ "$ENABLE_HY2" -eq 1 ]; then
+                    if [ $(( ENABLE_VLESS_WS + ENABLE_ANYTLS + ENABLE_REALITY )) -eq 0 ]; then
+                        warn "至少需要保留一个已启用的协议。"
+                        continue
+                    fi
+                    if ask_yn "确定要停用 Hysteria2 吗？" "N"; then
+                        ENABLE_HY2=0
+                        apply_and_refresh_config 0
+                    fi
+                else
+                    rebuild_reserved_ports "hy2"
+                    ENABLE_HY2=1
+                    recompute_needs_cert
+                    if [ "$NEEDS_CERT" -eq 1 ] && [ "$CERT_TYPE" = "none" ]; then
+                        configure_certificates
+                    fi
+                    configure_single_hysteria2 0
+                    apply_and_refresh_config 1
+                fi
+                ;;
+            4)
+                if [ "$ENABLE_REALITY" -eq 1 ]; then
+                    if [ $(( ENABLE_VLESS_WS + ENABLE_ANYTLS + ENABLE_HY2 )) -eq 0 ]; then
+                        warn "至少需要保留一个已启用的协议。"
+                        continue
+                    fi
+                    if ask_yn "确定要停用 VLESS + Reality 吗？" "N"; then
+                        ENABLE_REALITY=0
+                        apply_and_refresh_config 0
+                    fi
+                else
+                    rebuild_reserved_ports "reality"
+                    ENABLE_REALITY=1
+                    configure_single_reality 0
+                    apply_and_refresh_config 0
+                fi
+                ;;
+            *) warn "无效选项。" ;;
+        esac
+    done
+}
+
+menu_modify_ports() {
+    while :; do
+        section "修改端口配置 (随机或手动指定)"
+        if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
+            printf '  1) VLESS + WS (CF)   当前 TCP 端口: %s (边缘端口: %s)\n' "$VLESS_WS_PORT" "$VLESS_WS_EDGE_PORT"
+        fi
+        if [ "$ENABLE_ANYTLS" -eq 1 ]; then
+            printf '  2) AnyTLS            当前 TCP 端口: %s\n' "$ANYTLS_PORT"
+        fi
+        if [ "$ENABLE_HY2" -eq 1 ]; then
+            printf '  3) Hysteria2 (Hy2)   当前 UDP 端口: %s\n' "$HY2_PORT"
+        fi
+        if [ "$ENABLE_REALITY" -eq 1 ]; then
+            printf '  4) VLESS + Reality   当前 TCP 端口: %s\n' "$REALITY_PORT"
+        fi
+        if [ "$CERT_TYPE" = "acme" ] && [ "$ACME_CHALLENGE" = "http01" ]; then
+            printf '  5) ACME HTTP-01      当前 TCP 端口: %s\n' "$ACME_HTTP_PORT"
+        fi
+        printf '  0) 返回上级菜单\n'
+
+        ask "请选择要修改端口的项目" "0" _mpt_act
+        case "$_mpt_act" in
+            0) return 0 ;;
+            1)
+                if [ "$ENABLE_VLESS_WS" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                rebuild_reserved_ports "vless_ws"
+                configure_vless_ws_port_only
+                apply_and_refresh_config 0
+                ;;
+            2)
+                if [ "$ENABLE_ANYTLS" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                rebuild_reserved_ports "anytls"
+                prompt_port "AnyTLS" "tcp" ANYTLS_PORT "" "$ANYTLS_PORT"
+                apply_and_refresh_config 0
+                ;;
+            3)
+                if [ "$ENABLE_HY2" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                rebuild_reserved_ports "hy2"
+                prompt_port "Hysteria2" "udp" HY2_PORT "" "$HY2_PORT"
+                apply_and_refresh_config 0
+                ;;
+            4)
+                if [ "$ENABLE_REALITY" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                rebuild_reserved_ports "reality"
+                prompt_port "VLESS+Reality" "tcp" REALITY_PORT "" "$REALITY_PORT"
+                apply_and_refresh_config 0
+                ;;
+            5)
+                if [ "$CERT_TYPE" != "acme" ] || [ "$ACME_CHALLENGE" != "http01" ]; then warn "当前未使用 ACME HTTP-01。"; continue; fi
+                rebuild_reserved_ports "acme_http"
+                prompt_port "ACME HTTP-01" "tcp" ACME_HTTP_PORT "" "$ACME_HTTP_PORT"
+                apply_and_refresh_config 0
+                ;;
+            *) warn "无效选项。" ;;
+        esac
+    done
+}
+
+menu_modify_protocol_params() {
+    while :; do
+        section "修改已启用协议的详细参数"
+        if [ "$ENABLE_VLESS_WS" -eq 1 ]; then
+            printf '  1) VLESS + WS (CF)   (域名: %s, 路径: %s, 优选: %s)\n' "$VLESS_WS_DOMAIN" "$VLESS_WS_PATH" "$VLESS_WS_CONNECT_HOST"
+        fi
+        if [ "$ENABLE_ANYTLS" -eq 1 ]; then
+            printf '  2) AnyTLS            (直连地址: %s)\n' "$ANYTLS_CONNECT_HOST"
+        fi
+        if [ "$ENABLE_HY2" -eq 1 ]; then
+            printf '  3) Hysteria2 (Hy2)   (直连地址: %s)\n' "$HY2_CONNECT_HOST"
+        fi
+        if [ "$ENABLE_REALITY" -eq 1 ]; then
+            printf '  4) VLESS + Reality   (SNI: %s, Vision: %s, 直连地址: %s)\n' "$REALITY_SNI" "$REALITY_VISION" "$REALITY_CONNECT_HOST"
+        fi
+        printf '  0) 返回上级菜单\n'
+
+        ask "请选择要修改参数的协议" "0" _mpp_act
+        case "$_mpp_act" in
+            0) return 0 ;;
+            1)
+                if [ "$ENABLE_VLESS_WS" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                if ask_yn "是否更改 WSS/WS 回源模式 (当前 ORIGIN_TLS=${VLESS_WS_ORIGIN_TLS})？" "N"; then
+                    configure_vless_ws_mode
+                    recompute_needs_cert
+                    if [ "$NEEDS_CERT" -eq 1 ] && [ "$CERT_TYPE" = "none" ]; then
+                        rebuild_reserved_ports ""
+                        configure_certificates
+                    fi
+                fi
+                configure_single_vless_ws 1
+                apply_and_refresh_config 0
+                ;;
+            2)
+                if [ "$ENABLE_ANYTLS" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                configure_single_anytls 1
+                apply_and_refresh_config 0
+                ;;
+            3)
+                if [ "$ENABLE_HY2" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                configure_single_hysteria2 1
+                apply_and_refresh_config 0
+                ;;
+            4)
+                if [ "$ENABLE_REALITY" -ne 1 ]; then warn "该协议未启用。"; continue; fi
+                configure_single_reality 1
+                apply_and_refresh_config 0
+                ;;
+            *) warn "无效选项。" ;;
+        esac
+    done
+}
+
+menu_modify_existing_params() {
+    if ! ensure_state_loaded; then
+        return 0
+    fi
+    while :; do
+        section "修改端口、证书等已配置参数"
+        printf '  1) 修改证书配置       (当前: %s%s)\n' "$CERT_TYPE" "$(if [ -n "$CERT_DOMAIN" ]; then printf ', %s' "$CERT_DOMAIN"; fi)"
+        printf '  2) 修改协议监听端口   (随机或手动指定)\n'
+        printf '  3) 修改协议详细参数   (域名 / 优选IP / 路径 / 密码 / UUID / Reality 伪装等)\n'
+        printf '  4) 修改节点名称前缀   (当前: %s)\n' "$NODE_PREFIX"
+        printf '  5) 完整重新配置所有协议与证书\n'
+        printf '  0) 返回主菜单\n'
+
+        ask "请选择操作 (0-5)" "0" _me_act
+        case "$_me_act" in
+            0) return 0 ;;
+            1)
+                recompute_needs_cert
+                if [ "$NEEDS_CERT" -eq 0 ]; then
+                    warn "当前已启用的协议均不需要 TLS 证书 (例如仅启用了 Reality)。"
+                    continue
+                fi
+                rebuild_reserved_ports "acme_http"
+                configure_certificates
+                apply_and_refresh_config 0
+                ;;
+            2) menu_modify_ports ;;
+            3) menu_modify_protocol_params ;;
+            4)
+                ask "请输入新的 v2rayN 节点名称前缀" "$NODE_PREFIX" _new_prefix
+                _new_prefix=$(trim_ws "$_new_prefix")
+                if [ -n "$_new_prefix" ]; then
+                    NODE_PREFIX="$_new_prefix"
+                    save_state "$SHOES_STATE_FILE"
+                    generate_subscriptions "$SHOES_NODES_FILE" "$SHOES_SUB_FILE" "$SHOES_SUMMARY_FILE"
+                    ok "节点名称前缀已更新为: ${NODE_PREFIX}"
+                    show_summary
+                fi
+                ;;
+            5)
+                USED_TCP_PORTS=""
+                USED_UDP_PORTS=""
+                run_full_config_wizard
+                return 0
+                ;;
+            *) warn "无效选项。" ;;
+        esac
+    done
+}
+
+check_script_update() {
+    section "检查脚本与 shoes 版本更新"
+    info "当前脚本版本: v${SCRIPT_VERSION}"
+    info "脚本更新地址: ${SHOES_SCRIPT_URL}"
+
+    _upd_tmp=$(mktemp)
+    if ! curl -fsSL --max-time 20 "$SHOES_SCRIPT_URL" -o "$_upd_tmp"; then
+        rm -f "$_upd_tmp"
+        err "无法连接脚本更新源，请检查 VPS 网络或通过 SHOES_SCRIPT_URL 指定镜像地址。"
+        return 1
+    fi
+
+    if ! sh -n "$_upd_tmp" 2>/dev/null; then
+        rm -f "$_upd_tmp"
+        err "下载的远端脚本语法校验失败，已放弃更新以保护本地环境。"
+        return 1
+    fi
+
+    _remote_ver=$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$_upd_tmp" | head -n 1 || true)
+    if [ -z "$_remote_ver" ]; then
+        _remote_ver="unknown"
+    fi
+
+    _local_script="${SHOES_CONF_DIR}/install.sh"
+    if [ ! -f "$_local_script" ] && [ -f "$0" ]; then
+        _local_script="$0"
+    fi
+
+    _local_sha=""
+    if [ -f "$_local_script" ] && command -v sha256sum >/dev/null 2>&1; then
+        _local_sha=$(sha256sum "$_local_script" | awk '{print $1}')
+    fi
+    _remote_sha=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        _remote_sha=$(sha256sum "$_upd_tmp" | awk '{print $1}')
+    fi
+
+    info "远端脚本版本: v${_remote_ver}"
+    if [ -n "$_local_sha" ] && [ -n "$_remote_sha" ] && [ "$_local_sha" = "$_remote_sha" ]; then
+        ok "当前脚本已是最新版本 (v${SCRIPT_VERSION})。"
+        rm -f "$_upd_tmp"
+    else
+        warn "检测到脚本有新版本或新提交 (本地 v${SCRIPT_VERSION} -> 远端 v${_remote_ver})！"
+        if ask_yn "是否立即更新本地脚本 (shoes-ctl)？" "Y"; then
+            mkdir -p "$SHOES_CONF_DIR" "$(dirname "$SHOES_CTL")"
+            chmod 700 "$_upd_tmp"
+            mv -f "$_upd_tmp" "${SHOES_CONF_DIR}/install.sh"
+            ln -sf "${SHOES_CONF_DIR}/install.sh" "$SHOES_CTL"
+            ok "脚本已更新至 v${_remote_ver}！"
+            if [ "${SHOES_NO_EXEC_ON_UPDATE:-0}" != "1" ]; then
+                info "正在重新加载新版管理脚本..."
+                exec "$SHOES_CTL"
+            fi
+        else
+            rm -f "$_upd_tmp"
+            info "已取消脚本更新。"
+        fi
+    fi
+
+    # 顺带检查 shoes 核心二进制版本
+    if [ -x "$SHOES_BIN" ]; then
+        _cur_bin_ver=$("$SHOES_BIN" -V 2>/dev/null | awk '{print $2}' || true)
+        _lat_bin_tag=$(resolve_release_tag 2>/dev/null || true)
+        if [ -n "$_cur_bin_ver" ] && [ -n "$_lat_bin_tag" ]; then
+            _lat_clean=$(printf '%s' "$_lat_bin_tag" | sed 's/^v//')
+            if [ "$_cur_bin_ver" = "$_lat_clean" ]; then
+                ok "shoes 核心二进制已是最新版本 (${_lat_bin_tag})。"
+            else
+                warn "检测到 shoes 核心有新版本: 本地 ${_cur_bin_ver} -> 最新 ${_lat_bin_tag}"
+                if ask_yn "是否顺带更新 shoes 核心二进制？" "N"; then
+                    install_shoes_binary
+                    service_restart
+                fi
+            fi
+        fi
+    fi
+    return 0
+}
+
 service_status() {
     if [ "$INIT_SYS" = "systemd" ] && [ -d /run/systemd/system ]; then
         systemctl status shoes --no-pager -l || true
@@ -1898,9 +2471,9 @@ service_restart() {
         "$SHOES_BIN" check "$SHOES_CONF_FILE" || die "配置文件校验未通过，取消重启。"
     fi
     if [ "$INIT_SYS" = "systemd" ] && [ -d /run/systemd/system ]; then
-        systemctl restart shoes && ok "shoes 已重启。"
+        if systemctl restart shoes; then ok "shoes 已重启。"; else err "shoes 重启失败。"; fi
     elif [ "$INIT_SYS" = "openrc" ] && command -v rc-service >/dev/null 2>&1; then
-        rc-service shoes restart && ok "shoes 已重启。"
+        if rc-service shoes restart; then ok "shoes 已重启。"; else err "shoes 重启失败。"; fi
     else
         warn "未检测到 systemd/OpenRC，请手动重启进程。"
     fi
@@ -1937,6 +2510,7 @@ run_full_config_wizard() {
     apply_sysctl_tuning
     configure_firewall
     setup_service
+    save_state "$SHOES_STATE_FILE"
     generate_subscriptions "$SHOES_NODES_FILE" "$SHOES_SUB_FILE" "$SHOES_SUMMARY_FILE"
     install_self_ctl
     printf '\n'
@@ -1945,37 +2519,30 @@ run_full_config_wizard() {
 
 management_menu() {
     while :; do
-        section "shoes VPS 管理菜单 (${OS_PRETTY} / ${ARCH_NORM})"
-        printf '  1) 查看当前节点链接与 v2rayN Base64 订阅\n'
-        printf '  2) 查看服务状态与最近日志\n'
-        printf '  3) 重新配置协议、端口与证书 (保留二进制)\n'
-        printf '  4) 重启 shoes 服务\n'
-        printf '  5) 更新 shoes 至最新版本\n'
-        printf '  6) 完整重新安装 (重装依赖 + 二进制 + 重新配置)\n'
-        printf '  7) 卸载 shoes\n'
+        section "shoes-ctl 管理面板 v${SCRIPT_VERSION} (${OS_PRETTY} / ${ARCH_NORM})"
+        printf '  1) 配置其他协议       (新增或停用 VLESS+WS / AnyTLS / Hy2 / Reality)\n'
+        printf '  2) 修改已配置参数     (端口 / 证书 / 域名 / 密码 / 节点前缀等)\n'
+        printf '  3) 查看订阅链接       (v2rayN 节点分享链接与 Base64 合并订阅)\n'
+        printf '  4) 检查脚本的更新     (检查并一键更新 shoes-ctl 脚本与核心版本)\n'
+        printf '  ------------------------------------------------------------------\n'
+        printf '  5) 查看服务状态与日志\n'
+        printf '  6) 重启 shoes 服务\n'
+        printf '  7) 更新 shoes 核心至最新版本\n'
+        printf '  8) 卸载 shoes\n'
         printf '  0) 退出\n'
-        ask "请选择操作 (0-7)" "1" _mm_act
+        ask "请选择操作 (0-8)" "3" _mm_act
         case "$_mm_act" in
-            1) show_summary ;;
-            2) service_status ;;
-            3)
-                USED_TCP_PORTS=""
-                USED_UDP_PORTS=""
-                run_full_config_wizard
-                ;;
-            4) service_restart ;;
-            5)
+            1) menu_configure_other_protocols ;;
+            2) menu_modify_existing_params ;;
+            3) show_summary ;;
+            4) check_script_update ;;
+            5) service_status ;;
+            6) service_restart ;;
+            7)
                 install_shoes_binary
                 service_restart
                 ;;
-            6)
-                USED_TCP_PORTS=""
-                USED_UDP_PORTS=""
-                install_dependencies
-                install_shoes_binary
-                run_full_config_wizard
-                ;;
-            7) uninstall_shoes ;;
+            8) uninstall_shoes ;;
             0) exit 0 ;;
             *) warn "无效选项。" ;;
         esac
@@ -1988,11 +2555,39 @@ main() {
     detect_os
     detect_arch
 
-    section "shoes VPS 自动化部署脚本"
+    case "${1-}" in
+        sub|links|show)
+            show_summary
+            return 0
+            ;;
+        status|log|logs)
+            service_status
+            return 0
+            ;;
+        restart)
+            service_restart
+            return 0
+            ;;
+        update|upgrade)
+            check_script_update
+            return 0
+            ;;
+        --reinstall)
+            section "shoes VPS 重新安装 (v${SCRIPT_VERSION})"
+            ok "操作系统 : ${OS_PRETTY} (${OS_FAMILY}, 包管理: ${PKG_MGR}, 服务: ${INIT_SYS})"
+            ok "系统架构 : ${ARCH_RAW} -> ${TARGET_TRIPLE}"
+            install_dependencies
+            install_shoes_binary
+            run_full_config_wizard
+            return 0
+            ;;
+    esac
+
+    section "shoes VPS 自动化部署脚本 v${SCRIPT_VERSION}"
     ok "操作系统 : ${OS_PRETTY} (${OS_FAMILY}, 包管理: ${PKG_MGR}, 服务: ${INIT_SYS})"
     ok "系统架构 : ${ARCH_RAW} -> ${TARGET_TRIPLE}"
 
-    if [ -x "$SHOES_BIN" ] && [ -f "$SHOES_CONF_FILE" ] && [ "${1-}" != "--reinstall" ]; then
+    if [ -x "$SHOES_BIN" ] && [ -f "$SHOES_CONF_FILE" ]; then
         management_menu
         return 0
     fi

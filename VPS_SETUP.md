@@ -11,7 +11,28 @@ curl -fsSL https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh -
 sh install.sh
 ```
 
-> 首次部署完成后，脚本会自动安装管理命令 `shoes-ctl`，之后随时执行 `shoes-ctl` 即可查看订阅、重启服务、更新版本、修改配置或卸载。
+> 首次部署完成后，脚本会自动将自身持久化至 `/etc/shoes/install.sh`（状态保存在 `/etc/shoes/state.env`），并注册全局管理命令 **`shoes-ctl`**。
+
+### 日常管理指令 (`shoes-ctl`)
+
+随时在 VPS 上执行 `shoes-ctl` 打开交互式菜单：
+
+| 菜单编号 | 功能 | 说明 |
+| --- | --- | --- |
+| `1` | **配置其他协议** | 新增或停用 `VLESS+WS(CF)`、`AnyTLS`、`Hysteria2`、`VLESS+Reality`，保留现有协议参数不变；新增需证书协议时自动补充证书配置 |
+| `2` | **修改已配置参数** | 精准修改证书配置、单个协议端口（随机/手动）、协议详细参数（域名/优选IP/路径/密码/UUID/Reality 伪装与密钥）、节点前缀，或完整重配 |
+| `3` | **查看订阅链接** | 输出所有 v2rayN 节点分享链接、Base64 合并订阅文本与端口放行清单 |
+| `4` | **检查脚本的更新** | 拉取远端脚本并校验语法与 SHA-256，一键更新 `shoes-ctl`（并顺带检查 `shoes` 核心版本） |
+| `5`–`8` | **运维管理** | 查看服务状态与最近日志、重启服务、更新 `shoes` 核心二进制、彻底卸载 |
+
+快捷子命令（无需进入菜单）：
+
+```sh
+shoes-ctl sub      # 查看订阅链接与 Base64 订阅
+shoes-ctl update   # 检查脚本与核心更新
+shoes-ctl status   # 查看服务运行状态与日志
+shoes-ctl restart  # 校验配置并重启 shoes 服务
+```
 
 ### 可选环境变量
 
@@ -20,6 +41,7 @@ sh install.sh
 | `SHOES_REPO` | `cfal/shoes` | 下载预编译 Release 的 GitHub 仓库（若本 fork 发布 Release，可改为 `dabogeeee/shoes`） |
 | `SHOES_VERSION` | `latest` | 指定版本（如 `v0.3.8`） |
 | `SHOES_LIBC` | `musl` | Linux 目标 libc；默认 `musl` 静态链接以兼容所有 Debian 10/11/12/13 与 Alpine，Debian 也可设为 `gnu` |
+| `SHOES_SCRIPT_URL` | `https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh` | `shoes-ctl` 检查更新与更新自身使用的脚本源 URL |
 
 ## 功能一览
 
