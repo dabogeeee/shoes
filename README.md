@@ -1,348 +1,102 @@
 # shoes
 
-shoes is a high-performance multi-protocol proxy server written in Rust.
+`shoes` 是一款使用 Rust 编写的高性能多协议代理服务端。本仓库在原项目基础上内置了面向 **Debian / Alpine VPS** 的全自动交互式部署与管理脚本，可一站式完成安装、证书配置、多协议开放与 **v2rayN** 订阅生成。
 
-Documentation: [shoes-rs.github.io](https://shoes-rs.github.io/) for installation,
-configuration, protocol reference, CLI usage, and complete examples. Available
-in [English](https://shoes-rs.github.io/) and
-[Simplified Chinese](https://shoes-rs.github.io/zh-cn/).
+## VPS 一键自动部署脚本
 
-## Quick start
+在 **Debian** 或 **Alpine Linux** VPS 上以 `root` 执行：
 
-With shoes installed, validate and run the loopback-only SOCKS5 example from
-this checkout:
+```sh
+curl -fsSL https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh -o install.sh && sh install.sh
+```
+
+> 首次安装完成后会自动注册管理命令 `shoes-ctl`，后续随时运行 `shoes-ctl` 即可查看节点与订阅、查看状态/日志、重新配置、重启、更新或卸载。
+
+### 脚本核心能力
+
+- **系统与架构自动识别**：纯 POSIX `sh`（无需预装 bash），自动适配 Debian（`apt` + `systemd`）与 Alpine（`apk` + `OpenRC`），支持 `x86_64`、`arm64 (aarch64)`、`armv7`、`mips`（大端序），下载官方 Release 并自动核验 `SHA256SUMS`。
+- **灵活证书配置（基于 `shoes` 原生 `certificate_source`）**：
+  - **内置 ACME 自动申请**：支持 Let's Encrypt `HTTP-01` / `TLS-ALPN-01`，实时拉取 CA 条款并自动续期热更新。
+  - **自定义域名证书**：支持填写 `acme.sh` / `certbot` 路径（文件变动自动热重载）或终端粘贴 PEM（如 Cloudflare Origin CA）。
+  - **自签名证书**：无需域名，自动生成 ECDSA P-256 证书；若仅启用 Reality 则自动跳过证书步骤。
+- **多协议自选与端口分配**：支持单选/多选以下协议，每个协议均支持**随机可用端口**或**手动指定端口**（含占用检测与 CF 端口池适配）：
+  - **VLESS + WebSocket（Cloudflare CDN）**：支持 WSS / WS 回源及 CF 优选 IP/域名。
+  - **AnyTLS**：TLS 多路复用混淆（v2rayN 需配合 sing-box 内核）。
+  - **Hysteria2（QUIC/UDP）**：自动配置 8 MiB QUIC UDP 缓冲区与可选 sysctl/BBR 优化。
+  - **VLESS + Reality（XTLS-Vision）**：无需域名和证书，自动生成 X25519 密钥对与 ShortID。
+- **直接生成 v2rayN 订阅**：自动输出各协议分享链接与合并后的 Base64 订阅内容，持久化保存在 `/etc/shoes/nodes.txt`、`/etc/shoes/subscription_base64.txt` 与 `/etc/shoes/summary.txt`。
+
+### 可选环境变量
+
+```sh
+# 从指定仓库或指定版本安装（默认使用 cfal/shoes 最新版本 + musl 静态二进制）
+SHOES_REPO=cfal/shoes SHOES_VERSION=v0.3.8 SHOES_LIBC=musl sh install.sh
+```
+
+完整使用说明、Cloudflare 配置与防火墙/安全组注意事项请阅读 [VPS_SETUP.md](VPS_SETUP.md)。
+
+---
+
+## 官方文档与手动快速开始
+
+完整配置参考与协议文档请访问官方文档站：[简体中文](https://shoes-rs.github.io/zh-cn/) | [English](https://shoes-rs.github.io/)。  
+仓库内的 [examples/](examples/) 目录包含各类协议的完整示例 YAML。
+
+已安装 `shoes` 后，可直接校验并运行配置：
 
 ```sh
 shoes check examples/quickstart_socks.yaml
 shoes examples/quickstart_socks.yaml
 ```
 
-See the [first-configuration guide](https://shoes-rs.github.io/start/first-config/),
-[CLI reference](https://shoes-rs.github.io/operations/cli/), and
-[copyable example catalog](https://shoes-rs.github.io/start/examples/). The
-[tracked YAML files](examples/) are the source of those example pages.
+## 支持的协议与特性
 
-## Supported Protocols
+### 代理协议
 
-### Proxy Protocols
-- **HTTP/HTTPS**
-- **SOCKS5** (with UDP ASSOCIATE)
-- **Mixed** (auto-detect HTTP/SOCKS5)
-- **VMess AEAD**
-- **VLESS** (native encryption, resumption, and fallback for unencrypted VLESS)
-- **Shadowsocks**
-- **Trojan**
-- **Snell v3**
-- **Hysteria2**
-- **TUIC v5**
-- **AnyTLS**
-- **NaiveProxy**
-- **H2MUX** (supported with VMess, VLESS, Trojan, Shadowsocks, Snell)
+- **VLESS**（支持原生 VLESS Encryption、XTLS Vision 与回落）、**VMess AEAD**
+- **Hysteria2**、**TUIC v5**、**AnyTLS**、**NaiveProxy**
+- **Shadowsocks**（含 2022 BLAKE3 系列）、**Trojan**、**Snell v3**
+- **HTTP/HTTPS**、**SOCKS5**（含 UDP ASSOCIATE）、**Mixed**（自动识别 HTTP/SOCKS5）
+- **H2MUX** 多路复用、**WireGuard**（基于 GotaTun 的用户态 TCP/UDP）与 **TUN** 透明代理
 
-### Transport Protocols
-All server protocols plus:
-- **SagerNet UDP over TCP** (for Shadowsocks, SOCKS5, AnyTLS, NaiveProxy)
-- **ShadowTLS v3**
-- **TLS**
-- **WebSocket** (Shadowsocks SIP003)
-- **XHTTP / SplitHTTP** (packet-up, stream-up, stream-one over HTTP/1.1, HTTP/2, HTTP/3)
-- **XTLS Reality**
-  - Hybrid-first X25519MLKEM768 key exchange and optional ML-DSA-65 server authentication
-- **XTLS Vision** (for VLESS)
-- **Sudoku TCP mask** (Xray FinalMask-compatible, composable client/server wrapper; [configuration](https://shoes-rs.github.io/protocols/sudoku/))
+### 传输层与核心特性
 
-### TUN/VPN Mode
-- **WireGuard** - Userspace TCP/UDP server and client protocols using GotaTun, without root, an OS TUN, or host route changes (Unix only). See [WireGuard configuration](https://shoes-rs.github.io/protocols/wireguard/).
-- **TUN device support** - Layer 3 VPN for transparent proxying
-- Supported platforms: Linux, Android, iOS
+- **传输与伪装**：TCP / QUIC、TLS（SNI 分流）、WebSocket（含 Early Data）、XHTTP / SplitHTTP、XTLS Reality（支持 X25519MLKEM768 混合密钥交换与可选 ML-DSA-65）、ShadowTLS v3、Sudoku TCP mask。
+- **证书与运维**：命名 PEM 与共享证书源（文件热更新 + 内置 ACME HTTP-01 / TLS-ALPN-01）、配置热重载（`SIGHUP` / 文件监听）、规则分流与多跳代理链、上游分组与可选 Clash API 控制器。
 
-### Supported Ciphers
-- **VMess**: `aes-128-gcm`, `chacha20-poly1305`, `none`
-- **Shadowsocks**: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-ietf-poly1305`
-- **Snell v3**: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`
+## 其他安装方式
 
-For Clash.Meta/Mihomo legacy Snell clients, use `chacha20-ietf-poly1305` with v1
-or `aes-128-gcm` with v3. Run shoes v0.3.3 or newer for the corrected 16-byte
-Snell salts. These clients do not offer an AES-256 option. Do not use v2:
-shoes does not implement Snell v2 connection reuse or its half-close markers.
-Older Clash.Meta clients fail requests on reused v2 connections.
-shoes-to-shoes connections can also use `aes-256-gcm`; both ends must use the
-same cipher and run v0.3.3 or newer for AES-256 or ChaCha20.
+### 1. 预编译二进制
 
-## Features
-
-- **Multi-transport**: TCP or QUIC for all protocols
-- **TLS with SNI routing**: Select the outer TLS handler by Server Name Indication
-- **Opt-in TCP hostname sniffing**: Match inner TLS SNI or cleartext HTTP/1 Host without changing the connection destination ([TLS example](examples/sni_sniffing.yaml), [HTTP example](examples/http_host_sniffing.yaml), [semantics](https://shoes-rs.github.io/routing/rules/#tcp-hostname-sniffing))
-- **Upstream proxy chaining**: Multi-hop chains with load balancing
-- **Rule-based routing**: Route by IP/CIDR or hostname masks
-- **Named PEM certificates**: Define once, reference everywhere
-- **Live certificate sources**: Shared TLS/QUIC file rotation and built-in ACME HTTP-01/TLS-ALPN-01 ([configuration](https://shoes-rs.github.io/security/certificates/))
-- **TLS fingerprint authentication**: Certificate pinning for TLS/QUIC
-- **Hot reloading**: Apply config changes without restart
-- **Unix socket support**: Bind to Unix domain sockets
-- **Upstream groups and optional Clash controller**: Round-robin, manual selectors, and automatic URL tests (without an API listener); connection monitoring/cancellation and optional selector persistence ([configuration](https://shoes-rs.github.io/routing/clash-controller/), [example](examples/clash_api.yaml), [URL-test example](examples/url_test.yaml))
-
-For advanced access control (IP allowlist/blocklists), see [tobaru](https://github.com/cfal/tobaru).
-
-## Installation
-
-Building shoes requires Rust 1.99.1 or newer. Unix WireGuard builds include
-MPL-2.0-covered GotaTun code; binary and library distributors must retain
-[the dependency notices and corresponding source information](THIRD_PARTY_NOTICES.md).
-See [dependency maintenance](DEPENDENCIES.md) for protected forks, update
-constraints and required integration checks.
-
-Precompiled binaries are available on [GitHub Releases](https://github.com/cfal/shoes/releases)
-for Windows x86_64 (ZIP), Linux x86_64/aarch64 and macOS Intel/Apple Silicon.
-Since v0.3.7, releases also include
-Linux ARMv7 hard-float (`armv7-unknown-linux-gnueabihf` and
-`armv7-unknown-linux-musleabihf`), for CPUs that support 32-bit ARMv7 hard-float
-execution, not ARMv6 devices. GNU builds require a matching glibc userspace;
-musl builds are statically linked. ARMv7 release smoke checks run under QEMU,
-not on physical boards.
-
-Since v0.3.7, releases also include `mips-unknown-linux-musl`: a static,
-big-endian MIPS32r2, o32, soft-float CLI executable. It is not for little-endian
-MIPS, MIPS64, pre-R2 or R6 CPUs, and requires 4 KiB kernel pages. The executable
-is approximately 32 MiB, so check available storage. Validation uses QEMU user
-mode with a 24Kc CPU, not physical
-routers or an OpenWrt kernel; MIPS TUN and independent-peer WireGuard operation
-have not been validated. No MIPS shared library or container image is provided.
-The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
-and `-Z build-std`, plus the pinned OpenWrt 25.12.6 GCC 14.3.0/musl 1.2.5
-toolchain and GCC unwinder adapter in [the release workflow](.github/workflows/build.yml).
-
-Since v0.3.7, releases provide a separate `SHA256SUMS` asset
-and GitHub build-provenance attestations. From the directory containing the
-downloaded archives and checksum file:
+从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载对应平台归档（支持 Linux `x86_64`/`aarch64`/`armv7`/`mips`、macOS Intel/Apple Silicon、Windows `x86_64`），并可使用附带的 `SHA256SUMS` 校验：
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify shoes-armv7-unknown-linux-musleabihf.tar.gz --repo cfal/shoes
 ```
 
-On macOS, use `shasum -a 256 --check SHA256SUMS` (download all listed archives or
-check the selected archive's entry). Attestations verify build provenance, not
-Apple Developer ID signing or notarization; macOS signing is not yet provided.
+### 2. 从源码编译
 
-For the previously published release:
+需 Rust `1.99.1` 或更高版本，在仓库根目录执行：
 
-```bash
-cargo install shoes
-```
-
-GitHub release builds pin `h3` and `h3-quinn` to the
-[`cfal/h3` fork](https://github.com/cfal/h3/tree/0499e8647bf4d95d2658370feadeeea900638502).
-The fork keeps XHTTP's empty DATA probes from ending a body and isolates
-oversized headers to the affected request. DNS over HTTP/3 uses the same
-patches. See the [H3 maintenance notes](DEPENDENCIES.md#h3).
-
-The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/965662a46e25fbc2adaffe9891989c08e3d4930d)
-for VLESS Encryption's arbitrary-byte derivation contexts. Its upstream base,
-1.8.9, fixes AVX2 and AVX-512 assembly overreads without changing derived keys.
-See [fork maintenance notes](DEPENDENCIES.md#blake3) for provenance and compatibility requirements.
-
-Published nix 0.31.4 and 0.32.0 include the [iOS socket fix](DEPENDENCIES.md#nix);
-no nix workspace patch is needed.
-
-The `smoltcp` patch pins our [rebased TCP recovery fork](https://github.com/cfal/smoltcp/tree/8b79b32f2f054b0b584cb5b1712f28cd295ec4f8)
-to preserve TCP ACK sequencing during partial retransmission in TUN and WireGuard.
-It tracks unreleased upstream main after 0.14.0, including keepalive cancellation
-and the empty datagram-buffer fix. See [fork maintenance notes](DEPENDENCIES.md#smoltcp)
-for provenance and invariants.
-Retain it until adopting a registry release with equivalent loss-recovery fixes.
-When updating the pin, run the fork's `socket::tcp::test::` regressions with Reno
-and CUBIC enabled, plus shoes' rootless TUN and WireGuard suites.
-
-GitHub releases and checkout builds retain these patches. Crates.io publishing
-remains disabled because Cargo removes workspace patches from published packages.
-Remove the H3 patches only after adopting fixed registry versions that pass the
-H3 empty-DATA and idle-stream regressions. Remove the publishing guard only when
-all workspace patches have been replaced with registry dependencies. To install
-this revision from its checkout:
-
-```bash
+```sh
 cargo install --path . --locked
 ```
 
-After updating the H3 pins, run the empty-DATA and idle-stream regressions:
+> 本仓库通过 `Cargo.toml` 中的 `[patch.crates-io]` 固定了若干上游依赖补丁；依赖维护、移动端嵌入（Android/iOS FFI）及第三方许可声明见 [DEPENDENCIES.md](DEPENDENCIES.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### 3. Docker
+
+官方镜像发布于 `ghcr.io/cfal/shoes`（支持 `linux/amd64` 与 `linux/arm64`），默认读取 `/etc/shoes/config.yaml`：
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo test --locked --lib --features ffi h3_ -- --test-threads=1
-```
-
-### Mobile Embedding
-
-Android and iOS embedding remains supported through the Rust JNI/C interfaces.
-This repository does not ship Kotlin wrappers, AARs, or XCFrameworks. Applications
-own their platform glue and packaging, including Android `VpnService` or iOS
-Network Extension setup.
-
-Android embedding requires API level 24 or newer. Install `cargo-ndk` 4.1.2,
-set `ANDROID_NDK_HOME` to an installed Android NDK, and build the native libraries:
-
-```sh
-rustup target add aarch64-linux-android armv7-linux-androideabi
-CARGO_BUILD_JOBS=1 cargo ndk -t arm64-v8a -t armeabi-v7a -P 24 -- build --release --lib --locked
-```
-
-The resulting `target/<target>/release/libshoes.so` files expose the JNI methods
-in `src/ffi/android.rs`. The app supplies the matching
-`com.shoesproxy.ShoesNative` declarations and socket-protection callback.
-The callback object must expose `protect(fd: Int): Boolean`, delegating to
-`VpnService.protect`; a plain Kotlin lambda does not satisfy this JNI contract.
-
-For iOS, build on macOS with Xcode installed. These commands match CI's deployment
-target; set it to match the consuming app when integrating:
-
-```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-export IPHONEOS_DEPLOYMENT_TARGET=16.0
-CARGO_BUILD_JOBS=1 cargo build --release --lib --locked --target aarch64-apple-ios
-CARGO_BUILD_JOBS=1 cargo build --release --lib --locked --target aarch64-apple-ios-sim
-```
-
-Link `target/<target>/release/libshoes.a` using `include/shoes.h` through the app's
-bridging header or module map. After changing the C interface, use cbindgen 0.29.4
-to regenerate the header with
-`cbindgen --config cbindgen.toml --output include/shoes.h`. CI verifies the header
-matches the Rust interface.
-
-On both platforms, the app supplies `device_fd` in the TUN configuration and
-retains ownership of that descriptor until the native service has stopped.
-Distribute [the dependency notices and source information](THIRD_PARTY_NOTICES.md)
-with the app. CI cross-compiles the native libraries without packaging or
-publishing a mobile SDK.
-
-### Docker
-
-GHCR images are published at `ghcr.io/cfal/shoes` for `linux/amd64` and
-`linux/arm64`:
-
-- `master` follows the current branch head after both architectures pass the
-  container smoke test.
-- `sha-<full commit SHA>` is published before smoke verification and pins a
-  development commit image; retries reuse it.
-- `sha-<full commit SHA>-release` separately pins the official release build,
-  so publishing a release never reuses a development binary's version metadata.
-- A published GitHub release adds its exact tag, such as `v0.3.4`.
-- `latest` is set only by a `published` release event when that stable release
-  is GitHub's latest at promotion time.
-
-Only `master`, release tags, and `latest` wait for successful smoke tests.
-Converting a prerelease to stable or changing GitHub's latest release later
-does not update the image tags.
-
-Draft releases and tag pushes alone do not publish release image tags. Release
-tags must match `v` followed by the package version. `master`, `latest`,
-`buildcache*`, and `sha-*` are reserved. Publishing uses the repository's `GITHUB_TOKEN` with package
-write permission. After the first publication, make the GHCR package public
-in its package settings to allow anonymous pulls. Forks publish under their
-own repository name.
-
-```sh
-docker pull ghcr.io/cfal/shoes:master
-```
-
-Build an optimized local binary and its runtime image from the checkout:
-
-```sh
-docker build -t shoes:local \
-  --build-arg SHOES_BUILD_REVISION="$(git describe --always --exclude='*' --abbrev=12 --dirty=.dirty)" .
-```
-
-The build argument preserves the checkout revision without copying `.git` into
-the image. Omitting it produces a `+unknown` version. See
-[build metadata](https://shoes-rs.github.io/start/installation/#build-metadata) and
-[CLI build information](https://shoes-rs.github.io/operations/cli/#build-information).
-
-Verify the image on Linux with Python 3.11 or newer:
-
-```sh
-python3 scripts/smoke-docker.py shoes:local
-```
-
-The image runs as UID/GID `65532:65532` and reads `/etc/shoes/config.yaml` by
-default. Create a `config` directory containing `config.yaml`, for example:
-
-```yaml
-- address: "0.0.0.0:1080"
-  protocol:
-    type: socks
-```
-
-Mount the whole directory so configuration reloads also see files replaced by
-an editor. Configuration, certificates, and keys must be readable by the
-container user; relative paths resolve from `/etc/shoes`.
-
-```sh
+docker pull ghcr.io/cfal/shoes:latest
 docker run --rm --name shoes \
   --publish 127.0.0.1:1080:1080 \
   --mount type=bind,src="$(pwd)/config",dst=/etc/shoes,readonly \
-  ghcr.io/cfal/shoes:master
+  ghcr.io/cfal/shoes:latest
 ```
 
-Use `shoes:local` instead to run the checkout build.
-
-Files shoes writes cannot live in the read-only `/etc/shoes` mount. Give
-`cache_file_path`, fake DNS `state_file`, Unix socket listeners, and `--log-file`
-targets absolute paths on a separate writable mount owned by the container
-user. For example, create a private state directory:
-
-```sh
-mkdir -p state
-sudo chown 65532:65532 state
-sudo chmod 700 state
-```
-
-Set `cache_file_path: /var/lib/shoes/cache.db` in the configuration and add this
-option to `docker run`:
-
-```sh
---mount type=bind,src="$(pwd)/state",dst=/var/lib/shoes
-```
-
-Publish UDP ports separately for UDP listeners. Bind listeners to `0.0.0.0`
-inside the container; host port bindings control which clients can reach them.
-Configure authentication before exposing a proxy beyond the host.
-
-Arguments after the image name replace the default configuration argument:
-
-```sh
-docker run --rm shoes:local --version
-docker run --rm \
-  --mount type=bind,src="$(pwd)/config",dst=/etc/shoes,readonly \
-  shoes:local check /etc/shoes/config.yaml
-```
-
-The runtime includes CA certificates and the license/source notices under
-`/usr/share/doc/shoes`. No configuration or credentials are baked into it.
-Ordinary proxy and userspace WireGuard listeners need no extra capabilities.
-Linux TUN configurations require `--user 0:0`, `--cap-add NET_ADMIN`, and
-`--device /dev/net/tun`; their network changes remain in the container's network
-namespace unless host networking is explicitly selected.
-
-### WireGuard Kernel Interoperability
-
-Linux kernel peer tests require kernel WireGuard support, network/PID namespaces,
-passwordless sudo, `ip`, `wg`, `unshare`, and `timeout`. They run both shoes roles
-inside isolated namespaces without changing host routes. Coverage includes
-inner IPv4/IPv6 TCP and UDP, TCP half-close, PSK/no-PSK, MTUs 1280/1408, and VLESS
-chaining in both directions. Kernel handshake and byte counters verify that
-payloads actually cross WireGuard. Outer-chain cases require SOCKS -> VLESS before
-WireGuard, optionally with VLESS after it, and use an unreachable destination that
-only the outer proxy can translate, including IPv6 outer destinations. The 64-case
-matrix is supplemented by carrier outage/recovery, a real two-minute rekey with
-the same TCP flow, concurrent kernel peers, cross-peer source spoofing rejection,
-and wrong-PSK rejection/recovery. Missing prerequisites fail rather than skip.
-Set `SHOES_TEST_WG_BIN` to an absolute path to override `wg`.
-
-```sh
-CARGO_BUILD_JOBS=1 cargo test --locked --features privileged-tests --test privileged wireguard_kernel:: -- --test-threads=1
-```
-
-## Similar Projects
+## 同类项目参考
 
 - [apernet/hysteria](https://github.com/apernet/hysteria)
 - [ihciah/shadow-tls](https://github.com/ihciah/shadow-tls)
