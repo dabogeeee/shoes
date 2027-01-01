@@ -2,6 +2,7 @@ use super::*;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use tokio_util::task::AbortOnDropHandle;
 
 async fn request(address: SocketAddr, method: &str, path: &str) -> Value {
@@ -9,7 +10,7 @@ async fn request(address: SocketAddr, method: &str, path: &str) -> Value {
 }
 
 async fn request_with_body(address: SocketAddr, method: &str, path: &str, body: Value) -> Value {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let stream = TcpStream::connect(address).await.unwrap();
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -153,9 +154,7 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
 
 #[tokio::test]
 async fn clash_api_tun_counts_payload_and_cancels_destinations_independently() {
-    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let controller = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    drop(listener);
+    let controller = shoes_test_support::free_address();
     let tun = KernelTun::start_with(false, Some(false), 1500, 32768, |config| {
         start_shoes_server_with_sudo(&format!(
             "{config}\n- clash_api_address: '0.0.0.0:{}'\n  secret: tun-controller-test\n",
@@ -175,7 +174,7 @@ async fn clash_api_tun_counts_payload_and_cancels_destinations_independently() {
     let mut tcp = tun.connect_tcp(tcp_peer.local_addr().port()).await.unwrap();
     tcp.write_all(b"tcp-payload").await.unwrap();
     let mut received = [0; 11];
-    timeout(Duration::from_secs(5), tcp.read_exact(&mut received))
+    timeout(HANG_LIMIT, tcp.read_exact(&mut received))
         .await
         .unwrap()
         .unwrap();

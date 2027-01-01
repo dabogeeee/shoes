@@ -5,7 +5,7 @@ use crate::{
     wireguard::test_support as config,
 };
 use serde_json::json;
-use shoes_test_support::wireguard::EchoTargets;
+use shoes_test_support::{HANG_LIMIT, wireguard::EchoTargets};
 use std::{
     io,
     net::SocketAddr,
@@ -109,9 +109,7 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
         .enable_all()
         .build()
         .unwrap();
-    let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = reservation.local_addr().unwrap().port();
-    drop(reservation);
+    let port = shoes_test_support::free_port();
     for framed in [false, true] {
         let (wire, tun) = UnixDatagram::pair().unwrap();
         for socket in [&wire, &tun] {
@@ -149,7 +147,7 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
         let protected_sockets: Vec<_> = (0..2)
             .map(|_| {
                 protected_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_LIMIT)
                     .expect("WireGuard socket was not protected")
             })
             .collect();

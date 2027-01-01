@@ -1,6 +1,7 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{io, sync::Arc};
 
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -15,17 +16,7 @@ use crate::{
     async_stream::AsyncStream, resolver::NativeResolver, vless::encryption::ClientEncryption,
 };
 
-const LIMIT: Duration = Duration::from_secs(10);
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
-
-async fn port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 async fn listen(config: serde_json::Value) -> Tasks {
     let config = compiled_server(config);
@@ -54,10 +45,10 @@ async fn simultaneous_resumed_replays_across_bind_addresses_reach_destination_on
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::{sync::Barrier, task::JoinSet};
 
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         let (encryption, decryption) = fixture_settings("random", true, &[32]);
         let client = ClientEncryption::new(&encryption).unwrap();
-        let port = port().await;
+        let port = shoes_test_support::free_port();
         let mut listeners = listen(json!({
             "addresses":[format!("127.0.0.1:{port}"),format!("127.0.0.2:{port}")],
             "protocol":{"type":"vless","user_id":UUID,"decryption":decryption}
@@ -167,7 +158,7 @@ async fn native_tickets_are_shared_across_bind_ips_but_isolated_by_sni_and_webso
         tls_client_handler::TlsClientHandler,
         websocket::WebsocketTcpClientHandler,
     };
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         for tls in [false, true] {
             let (encryption, decryption) = fixture_settings("native", true, &[32]);
             let client = ClientEncryption::new(&encryption).unwrap();
@@ -183,7 +174,7 @@ async fn native_tickets_are_shared_across_bind_ips_but_isolated_by_sni_and_webso
                     {"matching_path":"/b","protocol":protocol}
                 ]})
             };
-            let port = port().await;
+            let port = shoes_test_support::free_port();
             let mut listeners = listen(json!({
                 "addresses":[format!("127.0.0.1:{port}"),format!("127.0.0.2:{port}")],"protocol":outer
             }))

@@ -1,6 +1,7 @@
 use crate::wireguard_support as config;
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     port_helper::PortHelper,
     test_fixture::{ProcessGuard, start_shoes_server},
 };
@@ -30,8 +31,7 @@ impl Pair {
         detour: bool,
         configure: impl FnOnce(&mut Value, &mut Value),
     ) -> io::Result<Self> {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let mut server = config::server(port);
@@ -51,7 +51,6 @@ impl Pair {
         }
         configure(&mut server, &mut client);
         servers.push(server);
-        drop(reservation);
         let server = start(&json!(servers))?;
         let client = start(&json!([client, config::socks(entry)]))?;
         ports.wait_for_all_ports().await?;
@@ -63,7 +62,7 @@ impl Pair {
 }
 
 pub async fn exchange(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> io::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         stream.write_all(bytes).await?;
         let mut reply = vec![0; bytes.len()];
         stream.read_exact(&mut reply).await?;
@@ -81,7 +80,7 @@ pub async fn udp_echo(
 ) -> io::Result<()> {
     use shoes_test_support::socks5::SocksDestination;
     use std::time::Duration;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match association
                 .send_to_with_timeout(

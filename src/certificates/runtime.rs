@@ -414,6 +414,7 @@ async fn watch_files(source: &Source) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn deferred_binds_require_a_known_covering_proxy_binding() {
@@ -441,8 +442,8 @@ mod tests {
     #[tokio::test]
     async fn http_bind_errors_identify_source_and_address_and_preserve_kind() {
         let directory = tempfile::tempdir().unwrap();
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = reserved.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
+        let occupied = TcpListener::bind(address).await.unwrap();
         let mut validated = crate::config::create_server_configs(serde_yaml::from_str(&format!(
             "- certificate_source: managed\n  type: acme\n  domains: [proxy.test]\n  directory_url: http://127.0.0.1:9/directory\n  state_dir: '{}'\n  challenge: {{type: http01, listen: ['{address}']}}\n", directory.path().join("state").display()
         )).unwrap()).unwrap();
@@ -468,7 +469,7 @@ mod tests {
                 .to_string()
                 .contains(&format!("managed HTTP-01 bind at {address}"))
         );
-        drop(reserved);
+        drop(occupied);
         registry.bind_pending().await.unwrap();
         registry.shutdown().await;
     }
@@ -506,11 +507,9 @@ mod tests {
     async fn http_shutdown_allows_immediate_rebind_and_restart() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
-            let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
+            let address = shoes_test_support::free_address();
             let configs = serde_json::json!([{
                 "certificate_source": "managed", "type": "acme", "domains": ["proxy.test"],
                 "directory_url": "http://127.0.0.1:9/directory", "state_dir": directory.path().join("state"),
@@ -578,7 +577,7 @@ mod tests {
             second.signing_key.serialize_pem(),
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while validated.certificates[0].current().unwrap().cert[0] != *second.cert.der() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -600,7 +599,7 @@ mod tests {
     #[cfg(unix)]
     async fn file_watches_follow_symlink_replacement_and_release_on_stop() {
         use std::os::unix::fs::symlink;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let dir = tempfile::tempdir().unwrap();
             let a = dir.path().join("a");
             let b = dir.path().join("b");
@@ -625,7 +624,7 @@ mod tests {
             symlink(&b, dir.path().join("next")).unwrap();
             std::fs::rename(dir.path().join("next"), &current).unwrap();
             let source = &validated.certificates[0];
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while source.current().unwrap().cert[0] != *second.cert.der() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -642,7 +641,7 @@ mod tests {
             assert!(Arc::ptr_eq(&source.current().unwrap(), &unchanged));
             std::fs::write(b.join("new.key"), first.signing_key.serialize_pem()).unwrap();
             std::fs::rename(b.join("new.key"), b.join("key.pem")).unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while source.current().unwrap().cert[0] != *first.cert.der() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -665,9 +664,7 @@ mod tests {
         let ca_path = directory.path().join("ca.crt");
         let first = rcgen::generate_simple_self_signed(vec!["ca.test".into()]).unwrap();
         std::fs::write(&ca_path, first.cert.pem()).unwrap();
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = reserved.local_addr().unwrap();
-        drop(reserved);
+        let address = shoes_test_support::free_address();
         let make = || {
             crate::config::create_server_configs(serde_yaml::from_value(serde_yaml::to_value(
                 serde_json::json!([{
@@ -704,11 +701,9 @@ mod tests {
 
     #[tokio::test]
     async fn acme_preparation_rollback_and_storage_handoff() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
-            let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
+            let address = shoes_test_support::free_address();
             let make = |contacts: &str, state: &str| {
                 crate::config::create_server_configs(
                     serde_yaml::from_str(&format!(

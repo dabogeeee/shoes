@@ -56,14 +56,6 @@ impl SessionPool {
     }
 
     pub fn take(&self, route: &RouteKey) -> Option<Arc<AnyTlsClientSession>> {
-        self.take_matching(|key| key == route.0)
-            .map(|(session, _)| session)
-    }
-
-    pub fn take_matching(
-        &self,
-        matches: impl Fn(&[usize]) -> bool,
-    ) -> Option<(Arc<AnyTlsClientSession>, Arc<dyn CarrierDialer>)> {
         let mut state = self.state.lock();
         let mut index = 0;
         while index < state.idle.len() {
@@ -72,9 +64,8 @@ impl SessionPool {
                 let idle = state.idle.remove(index).unwrap();
                 // close() never calls back into the pool.
                 idle.session.close();
-            } else if matches(&idle.route.route_key().0) {
-                let idle = state.idle.remove(index).unwrap();
-                return Some((idle.session, idle.route));
+            } else if idle.route.route_key() == route {
+                return Some(state.idle.remove(index).unwrap().session);
             } else {
                 index += 1;
             }
@@ -201,21 +192,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reaper_prunes_dead_sessions_below_the_retention_floor() {
-        #[derive(Debug)]
-        struct Route(RouteKey);
-
-        #[async_trait::async_trait]
-        impl CarrierDialer for Route {
-            fn route_key(&self) -> &RouteKey {
-                &self.0
-            }
-            async fn open_stream(
-                &self,
-            ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
-                panic!("reaping must not dial");
-            }
-        }
-
         let pool = SessionPool::new(PoolOptions {
             idle_session_check_interval_secs: 6,
             idle_session_timeout_secs: 6,
@@ -232,7 +208,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let route = Arc::new(Route(RouteKey(vec![1])));
+        let route = crate::tcp::carrier_dialer::test_route(vec![1]);
         let retained_route = Arc::downgrade(&route);
         pool.release(session.clone(), route);
         assert_eq!(pool.state.lock().idle.len(), 1);

@@ -5,6 +5,7 @@ use hickory_resolver::proto::{
 };
 use serde_json::json;
 use shoes_test_support::{
+    HANG_LIMIT,
     port_helper::PortHelper,
     socks5::{Socks5UdpAssociation, SocksDestination},
     wireguard::EchoTargets,
@@ -37,12 +38,12 @@ async fn serve_dns_connection(
             break;
         }
         let mut message = Message::from_vec(&bytes).unwrap();
-        let name = message.queries[0].name().to_string();
+        let name = message.queries[0].name.to_string();
         queries.send(name.clone()).unwrap();
         names.push(name);
         message.metadata.message_type = MessageType::Response;
         message.add_answer(Record::from_rdata(
-            message.queries[0].name().clone(),
+            message.queries[0].name.clone(),
             0,
             RData::A(A::new(198, 18, 0, 1)),
         ));
@@ -58,8 +59,8 @@ async fn serve_dns_connection(
 
 impl DnsPeer {
     async fn start() -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
+        let port = shoes_test_support::free_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let (query_tx, query_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
@@ -89,7 +90,7 @@ impl DnsPeer {
     }
 
     async fn wait_closed(&mut self, query: &str) -> io::Result<()> {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             loop {
                 let names = self.closed.recv().await.expect("DNS responder stopped");
                 if names.iter().any(|name| name == query) {
@@ -110,8 +111,7 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         let mut new_dns = DnsPeer::start().await?;
         let forbidden_tcp = TcpListener::bind(("::1", new_dns.port)).await?;
         let forbidden_udp = UdpSocket::bind(("::1", new_dns.port)).await?;
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let directory = tempfile::tempdir()?;
@@ -153,7 +153,6 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
             &client_path,
             serde_yaml::to_string(&client_config(old_dns.port)).unwrap(),
         )?;
-        drop(reservation);
         let mut server = Process::start(&server_path, &["--no-reload"]);
         let mut client = Process::start(&client_path, &["--no-reload"]);
         server.wait_for("Servers ready").await;

@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[test]
 fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()> {
@@ -22,7 +23,7 @@ fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()>
                 let (_process, _config) = start_shoes_server(
                     &serde_yaml::to_string(&json!([config::client(kernel.port()?), tun,])).unwrap(),
                 )?;
-                timeout(Duration::from_secs(10), async {
+                timeout(HANG_LIMIT, async {
                     loop {
                         if let Ok(addresses) =
                             run("ip", &["-j", "-4", "address", "show", "dev", name])
@@ -90,8 +91,7 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
         "wireguard_kernel::network::native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles",
         async {
             for shoes_server in [false, true] {
-                let reservation = std::net::UdpSocket::bind("[::1]:0")?;
-                let port = reservation.local_addr()?.port();
+                let port = shoes_test_support::free_port();
                 let kernel = KernelPeer::configured(
                     1408,
                     true,
@@ -130,7 +130,6 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                 if shoes_server {
                     socks["rules"] = json!("allow-all-direct");
                 }
-                drop(reservation);
                 let (_process, _config) =
                     start_shoes_server(&serde_yaml::to_string(&json!([endpoint, socks])).unwrap())?;
                 ports.wait_for_all_ports().await?;
@@ -140,7 +139,7 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                     if shoes_server {
                         let target: IpAddr =
                             if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
-                        timeout(Duration::from_secs(20), async {
+                        timeout(HANG_LIMIT, async {
                             bulk_echo(
                                 TcpStream::connect(SocketAddr::new(target, echo.tcp().port()))
                                     .await?,
@@ -503,15 +502,7 @@ async fn run_shaped_bulk_starvation_case(shoes_server: bool) -> io::Result<()> {
         ],
     )?;
 
-    let reservation = if shoes_server {
-        Some(std::net::UdpSocket::bind("10.200.0.1:0")?)
-    } else {
-        None
-    };
-    let shoes_port = reservation
-        .as_ref()
-        .map(|socket| socket.local_addr().map(|addr| addr.port()))
-        .transpose()?;
+    let shoes_port = shoes_server.then(shoes_test_support::free_port);
 
     peer_ns.run("ip", &["link", "add", "wg0", "type", "wireguard"])?;
     let (local_key, peer_key, wg_addr, wg_route, wg_endpoint) = if shoes_server {
@@ -609,7 +600,6 @@ async fn run_shaped_bulk_starvation_case(shoes_server: bool) -> io::Result<()> {
         });
         let mut socks = config::socks(socks_port);
         socks["rules"] = json!("allow-all-direct");
-        drop(reservation);
         let shoes = start_shoes_server(&serde_yaml::to_string(&json!([endpoint, socks])).unwrap())?;
         ports.wait_for_all_ports().await?;
         let target_ip: IpAddr = "10.88.0.1".parse().unwrap();

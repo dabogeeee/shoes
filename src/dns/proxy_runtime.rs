@@ -169,12 +169,7 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                         server_addr,
                         started.elapsed()
                     );
-                    let stream: Box<dyn AsyncStream> =
-                        Box::new(crate::prepend_stream::PrependStream::new(
-                            result.client_stream,
-                            result.early_data.map(Vec::into_boxed_slice),
-                        ));
-                    Ok(AsyncIoTokioAsStd(stream))
+                    Ok(AsyncIoTokioAsStd(result.into_stream()))
                 }
                 Ok(Err(e)) => {
                     log::debug!(
@@ -202,10 +197,10 @@ impl RuntimeProvider for ProxyRuntimeProvider {
         })
     }
 
-    fn bind_udp(
+    fn connect_udp(
         &self,
         local_addr: SocketAddr,
-        _server_addr: SocketAddr,
+        server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
         let chain_group = self.chain_group.clone();
         let retirement = self.retirement.clone();
@@ -223,7 +218,9 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                 bind_interface,
                 Some(local_addr),
             )?;
-            tokio::net::UdpSocket::from_std(socket.into())
+            let socket = tokio::net::UdpSocket::from_std(socket.into())?;
+            socket.connect(server_addr).await?;
+            Ok(socket)
         })
     }
 
@@ -248,7 +245,7 @@ impl QuicSocketBinder for ProxyQuicBinder {
         &self,
         local_addr: SocketAddr,
         _server_addr: SocketAddr,
-    ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
+    ) -> io::Result<hickory_resolver::net::quic::QuicSocket> {
         if self.retirement.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -266,7 +263,7 @@ impl QuicSocketBinder for ProxyQuicBinder {
             socket2::SockRef::from(&socket),
             self.socket_buffer,
         );
-        crate::quic_endpoint::socket_with_memory(socket.into(), memory)
+        crate::quic_endpoint::socket_with_memory(socket.into(), memory).map(Into::into)
     }
 }
 

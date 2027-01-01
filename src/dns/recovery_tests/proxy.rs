@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Relay {
@@ -75,8 +76,7 @@ struct Proxy {
 
 impl Proxy {
     async fn start(xhttp: bool) -> Self {
-        let reservation = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let address = SocketAddr::from(([127, 0, 0, 1], reservation.local_addr().unwrap().port()));
+        let address = shoes_test_support::free_address();
         let protocol = json!({"type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000"});
         let (server, client) = if xhttp {
             let server =
@@ -109,7 +109,6 @@ impl Proxy {
         .configs
         .remove(0);
         let network = crate::network_tasks::NetworkLifetime::default();
-        drop(reservation);
         let handles = network
             .scope(crate::tcp::tcp_server::start_servers(
                 config,
@@ -277,7 +276,7 @@ async fn doh_over_xhttp_stream_reset_reconnects_without_retiring_the_carrier() {
         perform(0).await.unwrap();
         fixture.stall.store(true, Ordering::SeqCst);
         let active = tokio::spawn(perform(1));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while fixture.requests.load(Ordering::SeqCst) != 2 {
                 tokio::task::yield_now().await;
             }
@@ -361,7 +360,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
     let servers = [failed.address, healthy.address]
         .into_iter()
         .map(|address| {
-            let mut connection = hickory_resolver::config::ConnectionConfig::https(
+            let mut connection = hickory_resolver::net::ConnectionConfig::https(
                 "localhost".into(),
                 Some("/dns-query".into()),
             );
@@ -381,6 +380,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
                 ..Default::default()
             },
             "proxy setup failover".into(),
+            Arc::default(),
         )
         .unwrap()
     });
@@ -398,7 +398,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
 
 #[tokio::test]
 async fn rejected_proxy_pin_is_not_retried_or_bypassed() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let mut proxy = Proxy::start(false).await;
         proxy.client["protocol"]["server_fingerprints"] = json!(["00".repeat(32)]);

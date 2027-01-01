@@ -413,19 +413,19 @@ mod accept_loop_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::accept_loop_tests::{CHILD, LIMIT, client_config, is_refusal, runtime};
+    use super::accept_loop_tests::{CHILD, client_config, is_refusal, runtime};
     use super::*;
     use crate::address::NetLocation;
     use crate::config::{GlobalLimits, ResolvedRuleConfig, Transport};
     use crate::option_util::{NoneOrSome, OneOrSome};
     use crate::resolver::NativeResolver;
     use crate::resources::snapshot;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
     use tokio::time::timeout;
 
     async fn assert_partial_startup_cleanup(protocol: ResolvedServerProxyConfig) {
-        let first = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let first_addr = first.local_addr().unwrap();
+        let first_addr = shoes_test_support::free_address();
         let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let occupied_addr = occupied.local_addr().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -459,12 +459,11 @@ mod tests {
             rules: NoneOrSome::One(rule),
             dns: None,
         };
-        drop(first);
         let error = start_quic_servers(config, Arc::new(NativeResolver::new()))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if let Ok(socket) = std::net::UdpSocket::bind(first_addr) {
                     break socket;
@@ -557,7 +556,7 @@ mod tests {
             let refusals = snapshot().quic_buffer_bytes.rejected;
             assert!(handler.prepare(incoming).is_none());
             assert_eq!(snapshot().quic_buffer_bytes.rejected, refusals + 1);
-            let error = timeout(LIMIT, second)
+            let error = timeout(HANG_LIMIT, second)
                 .await
                 .expect("handshake did not end")
                 .expect_err("handshake succeeded");

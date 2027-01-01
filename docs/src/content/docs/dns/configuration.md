@@ -44,13 +44,41 @@ respectively. A URL object accepts these options:
 | `timeout_secs` | 5 | Whole lookup timeout; `0` disables it |
 | `connect_timeout_secs` | 5 | Connection setup timeout |
 | `attempts` | 1 | Query retry attempts |
+| `cache_min_ttl_secs` | 0 | Minimum TTL for successful upstream address answers; 0-3600, unavailable for `system` |
 | `native_cache_secs` | 0 | System-only application memoization window; see [native DNS](/dns/native/) |
 
 `ip_strategy` also accepts `ipv4_only`, `ipv6_only`, `ipv4_and_ipv6`, and
 `ipv6_then_ipv4`. Option objects reject unknown fields. A non-system upstream
-cannot set `native_cache_secs`, even to zero. `bootstrap_url` must not itself
-contain a hostname; named groups may be used for multi-step bootstrap, but
-cycles are rejected.
+cannot set `native_cache_secs`, even to zero; `system` cannot set
+`cache_min_ttl_secs`, even to zero. `bootstrap_url` must not itself contain a
+hostname; named groups may be used for multi-step bootstrap, but cycles are
+rejected.
+
+This example sets a 60-second TTL floor for successful answers:
+
+```yaml
+dns:
+  servers:
+    - url: tcp://1.1.1.1
+      cache_min_ttl_secs: 60
+```
+
+`cache_min_ttl_secs` accepts 0 to 3600 seconds. Omission or 0 preserves ordinary
+upstream TTL behavior. A positive value raises the TTL of successful address
+answers to at least this value within the current cache, including answers whose
+upstream TTL is shorter or zero. A changed address can therefore be noticed up
+to this many seconds later. This also applies to proxy hostnames resolved
+through this server and to services that switch addresses for failover; resolve
+such names through a server without this option. System DNS uses
+`native_cache_secs` instead.
+
+Empty and failed answers keep their own cache times. Raw forwarded client
+queries (`dns_hijack`) keep the answer's TTL, while [tendns](/dns/tendns/)
+publications and Fake-IP mappings keep their own lifetimes. When a tendns name
+aliases a public name, however, the ordinary lookup of that public name uses
+this cache and its minimum. All servers in a group should use the same value:
+different values prevent pooling, so both ordinary lookups and raw forwarding
+try servers one after another instead of in parallel.
 
 TCP and TLS keep processing buffered replies after discarding responses for
 inactive queries. This does not add retries or extend configured deadlines.
@@ -72,6 +100,21 @@ chain wrappers or a named group to preserve alternative routes.
 
 ## Transport Recovery
 
+Rebuilding a Hickory resolver after 60 seconds of inactivity or a transport
+failure keeps cached hostname answers until their original expiry. Each pool
+or separate fallback server has its own cache. A successful configuration
+reload or network refresh starts with empty caches. A rejected reload leaves
+the running caches intact. If the wall clock advances more than a second
+beyond the monotonic clock, as can happen during sleep, the next hostname
+lookup clears that cache.
+
+For `tls://`, Shoes verifies the certificate against the configured server
+name and omits SNI from the TLS handshake. `connect_timeout_secs` applies
+to TCP setup and the TLS handshake.
+
+DoH over HTTP/2 and HTTP/3 always uses POST. Even short DNS messages
+stay in the request body and out of the URL.
+
 DoH transport failures retire the failed connection, including active sockets and
 background drivers. Later queries can reconnect without restarting Shoes or
 requiring an interface change. Resolver replacement is coalesced; a late failure
@@ -92,7 +135,13 @@ later queries, without an extra same-query wait or resolver retirement. Short
 caller deadlines and canceled queries do not invalidate a shared handshake or an
 otherwise healthy connection.
 
-NXDOMAIN, NODATA, SERVFAIL, HTTP status failures, certificate/authentication
+When a server returns a DNS error such as SERVFAIL or REFUSED during a
+hostname lookup, Hickory can try another configured server in the same pool
+within the original deadline. Raw DNS forwarding (`dns_hijack`) passes these
+valid replies back to the client. These codes do not trigger resolver
+replacement on either path.
+
+NXDOMAIN, NODATA, HTTP status failures, certificate/authentication
 failures, and local admission pressure do not trigger resolver replacement.
 Permanent errors remain visible. There is no direct-DNS fallback or security
 downgrade. A failed shared carrier needs its own transport recovery; XHTTP H2

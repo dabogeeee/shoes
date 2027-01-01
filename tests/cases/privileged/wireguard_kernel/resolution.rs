@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::net::ToSocketAddrs;
 
 fn isolated_hosts(contents: &str) -> io::Result<tempfile::NamedTempFile> {
@@ -108,15 +109,11 @@ fn peer_hostname_is_resolved_again_on_process_reload() -> io::Result<()> {
         "wireguard_kernel::resolution::peer_hostname_is_resolved_again_on_process_reload",
         async {
             let hosts = isolated_hosts("127.0.0.1 localhost peer.wireguard.test\n")?;
-            let reservation = std::net::UdpSocket::bind("127.0.0.1:0")?;
-            let port = reservation.local_addr()?.port();
-            let second = std::net::UdpSocket::bind(("127.0.0.2", port))?;
+            let port = shoes_test_support::free_port();
             let mut server = config::server(port);
             server["address"] = json!(format!("127.0.0.1:{port}"));
-            drop(reservation);
             let first = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             server["address"] = json!(format!("127.0.0.2:{port}"));
-            drop(second);
             let _second = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             let mut endpoint = config::client(port);
             endpoint["client_chains"][0]["address"] = json!(format!("peer.wireguard.test:{port}"));
@@ -155,10 +152,10 @@ fn peer_hostname_is_resolved_again_on_process_reload() -> io::Result<()> {
                 0
             );
             assert!(!matches!(
-                timeout(Duration::from_secs(5), stream.read(&mut [0])).await,
+                timeout(HANG_LIMIT, stream.read(&mut [0])).await,
                 Err(_) | Ok(Ok(1))
             ));
-            timeout(Duration::from_secs(10), async {
+            timeout(HANG_LIMIT, async {
                 loop {
                     if TcpStream::connect(("127.0.0.1", entry)).await.is_ok() {
                         return;

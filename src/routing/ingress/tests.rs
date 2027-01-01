@@ -7,6 +7,7 @@ use crate::resolver::{DnsExchangeFuture, ResolveFuture};
 use crate::rules::{Compiler, Expression, Network, Protocol};
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RecordType};
+use shoes_test_support::HANG_LIMIT;
 use std::pin::Pin;
 use tokio::io::ReadBuf;
 
@@ -353,10 +354,7 @@ impl Resolver for RealDns {
 fn query(kind: RecordType) -> Vec<u8> {
     let mut request = Message::query();
     request.metadata.id = 42;
-    request.add_query(Query::query(
-        Name::from_ascii("test.example.").unwrap(),
-        kind,
-    ));
+    request.add_query(Query::new(Name::from_ascii("test.example.").unwrap(), kind));
     request.to_vec().unwrap()
 }
 
@@ -575,7 +573,7 @@ async fn snell_dns_hostname_replies_are_resolved_before_ip_only_framing() {
         }
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let resolver: Arc<dyn Resolver> = Arc::new(DnsAddress);
         let context = Arc::new(DnsContext::new(Default::default(), resolver.clone()).unwrap());
         let selector = Arc::new(

@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -14,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 #[path = "transport_tests.rs"]
 pub(crate) mod tests;
+
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// h2 copies transport errors as kind and text, discarding errno and typed causes.
 #[derive(Clone, Debug, Default)]
@@ -26,20 +29,19 @@ struct State {
     terminal: OnceLock<Option<Arc<io::Error>>>,
 }
 
-#[derive(Debug)]
-struct TerminalError(Arc<io::Error>);
-
-impl fmt::Display for TerminalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for TerminalError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        // Arc<io::Error>::source skips the io::Error and can lose its errno.
-        Some(self.0.as_ref())
-    }
+/// Bounds the shared setup attempt and retains the same failure for all waiters.
+pub(crate) async fn shared_dial<T>(
+    dial: impl Future<Output = io::Result<T>>,
+) -> Result<T, Arc<io::Error>> {
+    tokio::time::timeout(DIAL_TIMEOUT, dial)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/2 connection setup timed out",
+            ))
+        })
+        .map_err(Arc::new)
 }
 
 impl TransportErrors {
@@ -68,7 +70,7 @@ impl TransportErrors {
 
     pub(crate) fn terminal_error(&self) -> io::Error {
         match self.0.terminal.get() {
-            Some(Some(error)) => io::Error::new(error.kind(), TerminalError(error.clone())),
+            Some(Some(error)) => crate::util::shared_error(error.clone()),
             _ => io::ErrorKind::ConnectionAborted.into(),
         }
     }
@@ -92,7 +94,7 @@ impl TransportErrors {
         }
     }
 
-    pub(crate) fn cause(&self, error: &h2::Error) -> Option<Arc<io::Error>> {
+    fn cause(&self, error: &h2::Error) -> Option<Arc<io::Error>> {
         let reported = error.get_io()?;
         let original = self.0.terminal.get()?.as_ref()?;
         let text = match original.get_ref() {
@@ -113,12 +115,7 @@ impl TransportErrors {
         if self.0.forced.load(Ordering::Acquire) && !error.is_reset() {
             return self.terminal_error();
         }
-        let cause = self.cause(&error);
-        Self::map_captured(error, cause)
-    }
-
-    pub(crate) fn map_captured(error: h2::Error, cause: Option<Arc<io::Error>>) -> io::Error {
-        match cause {
+        match self.cause(&error) {
             Some(cause) => io::Error::other(RecoveredError {
                 error,
                 cause: Some(cause),
@@ -165,17 +162,37 @@ impl Error for RecoveredError {
     }
 }
 
+pub(crate) type LastReceived = Arc<parking_lot::Mutex<tokio::time::Instant>>;
+
+/// Returns true once a silent connection leaves a PING unanswered, or false if the connection ended.
+pub(crate) async fn pong_overdue(
+    mut ping: h2::PingPong,
+    received: LastReceived,
+    receive_idle: Duration,
+    pong_timeout: Duration,
+) -> bool {
+    loop {
+        let deadline = *received.lock() + receive_idle;
+        tokio::time::sleep_until(deadline).await;
+        if tokio::time::Instant::now() < *received.lock() + receive_idle {
+            continue;
+        }
+        match tokio::time::timeout(pong_timeout, ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(crate) struct ObservedIo<T> {
     inner: T,
     errors: TransportErrors,
-    received: Option<Arc<parking_lot::Mutex<tokio::time::Instant>>>,
+    received: Option<LastReceived>,
 }
 
 impl<T> ObservedIo<T> {
-    pub(crate) fn observe_receive(
-        mut self,
-        received: Arc<parking_lot::Mutex<tokio::time::Instant>>,
-    ) -> Self {
+    pub(crate) fn observe_receive(mut self, received: LastReceived) -> Self {
         self.received = Some(received);
         self
     }

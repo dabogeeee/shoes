@@ -1,10 +1,11 @@
-use crate::{Process, available_address};
+use crate::Process;
 use hickory_resolver::proto::{
     op::{Message, Query},
     rr::{Name, RData, RecordType},
 };
 use serde_json::json;
-use shoes_test_support::socks5::Socks5UdpAssociation;
+use shoes_test_support::free_address;
+use shoes_test_support::{HANG_LIMIT, socks5::Socks5UdpAssociation};
 use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 
 async fn query(port: u16, name: &str) -> Ipv4Addr {
@@ -13,7 +14,7 @@ async fn query(port: u16, name: &str) -> Ipv4Addr {
         .unwrap();
     let mut request = Message::query();
     request.metadata.id = 92;
-    request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    request.add_query(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
     let reply = association
         .send_to("198.18.0.1:53".parse().unwrap(), &request.to_vec().unwrap())
         .await
@@ -32,7 +33,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let state = directory.path().join("fake.json");
-        let port = available_address().port();
+        let port = shoes_test_support::free_port();
         let mut config = json!([
             {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
              "fake_ip":{"state_file":state,"max_entries":16,"ipv4_range":"198.18.0.0/24"}},
@@ -102,7 +103,7 @@ async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let state = directory.path().join("fake.json");
-        let port = available_address().port();
+        let port = shoes_test_support::free_port();
         let config = json!([
             {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
              "fake_ip":{"state_file":state,"max_entries":16}},
@@ -140,7 +141,7 @@ async fn shutdown_during_reload_checkpoints_both_fake_ip_states() {
             {"dns_group":"current", "dns_servers":"system", "fake_ip":{
                 "state_file":current, "ipv4_range":"198.18.0.0/24", "max_entries":16
             }},
-            {"address":available_address().to_string(), "protocol":{"type":"socks"},
+            {"address":free_address().to_string(), "protocol":{"type":"socks"},
              "dns":{"servers":"current"}}
         ]);
         std::fs::write(&path, config.to_string()).unwrap();
@@ -159,7 +160,7 @@ async fn shutdown_during_reload_checkpoints_both_fake_ip_states() {
         std::fs::write(&path, config.to_string()).unwrap();
         process.signal(libc::SIGHUP);
         let mut request = [0; 48];
-        let size = tokio::time::timeout(Duration::from_secs(5), ntp.recv(&mut request))
+        let size = tokio::time::timeout(HANG_LIMIT, ntp.recv(&mut request))
             .await
             .expect("candidate did not start NTP synchronization")
             .unwrap();

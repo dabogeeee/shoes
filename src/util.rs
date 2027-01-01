@@ -1,3 +1,5 @@
+use std::{fmt, io, sync::Arc};
+
 use tokio::io::AsyncWriteExt;
 
 use crate::async_stream::AsyncShutdownMessageExt;
@@ -38,12 +40,37 @@ pub(crate) async fn timeout_stream_setup<T>(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream setup timed out"))?
 }
 
+/// Preserves the original error in the source chain for errno and resource checks.
+/// The Error implementation on Arc skips the wrapped io::Error.
+pub(crate) fn shared_error(error: Arc<io::Error>) -> io::Error {
+    #[derive(Debug)]
+    struct SharedError(Arc<io::Error>);
+
+    impl fmt::Display for SharedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl std::error::Error for SharedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    io::Error::new(error.kind(), SharedError(error))
+}
+
 #[inline]
 pub fn allocate_vec(len: usize) -> Vec<u8> {
     vec![0; len]
 }
 
-// a cancellable alternative to AsyncWriteExt::write_all
+/// Writes the whole buffer and returns on the first error.
+///
+/// `AsyncWriteExt::write_all` retries `Interrupted` within one poll. Non-blocking sockets never
+/// report it, and shoes uses it for lasting states such as a retired network, so a stream that
+/// repeats the error would block its thread forever and ignore timeouts.
 #[inline]
 pub async fn write_all<T: AsyncWriteExt + Unpin>(
     stream: &mut T,

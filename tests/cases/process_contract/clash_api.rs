@@ -1,4 +1,5 @@
-use super::{Process, available_address, reserve_address};
+use super::Process;
+use shoes_test_support::free_address;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use futures::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -21,7 +23,7 @@ async fn controller_accept_recovers_after_descriptor_exhaustion() {
     use std::process::{Command, Stdio};
     let directory = tempfile::tempdir().unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let address = available_address();
+    let address = free_address();
     let socket = directory.path().join("api.sock");
     let config = directory.path().join("config.yaml");
     std::fs::write(
@@ -99,7 +101,7 @@ async fn request_io<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .unwrap();
@@ -182,7 +184,7 @@ async fn websocket_path(
 }
 
 async fn frame(ws: &mut hyper_tungstenite::WebSocketStream<TcpStream>) -> Value {
-    let message = timeout(Duration::from_secs(3), ws.next())
+    let message = timeout(HANG_LIMIT, ws.next())
         .await
         .unwrap()
         .unwrap()
@@ -244,7 +246,7 @@ async fn flow(entry: SocketAddr, marker: u8) -> TcpStream {
 async fn check_flow(stream: &mut TcpStream, marker: u8) {
     stream.write_all(b"ping").await.unwrap();
     let mut bytes = [0; 4];
-    timeout(Duration::from_secs(3), stream.read_exact(&mut bytes))
+    timeout(HANG_LIMIT, stream.read_exact(&mut bytes))
         .await
         .unwrap()
         .unwrap();
@@ -256,7 +258,6 @@ struct Fixture {
     config: Value,
     api: SocketAddr,
     entry: SocketAddr,
-    reservations: Option<[std::net::TcpListener; 2]>,
     _egress: Vec<AbortOnDropHandle<()>>,
 }
 
@@ -285,8 +286,8 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (api_listener, api) = reserve_address();
-        let (entry_listener, entry) = reserve_address();
+        let api = free_address();
+        let entry = free_address();
         let config = json!([
             {"clash_api_address":format!("0.0.0.0:{}", api.port()), "secret":SECRET, "cors_origins":["https://dashboard.example"]},
             {"clash_api_path":directory.path().join("api.sock"), "secret":SECRET},
@@ -302,7 +303,6 @@ impl Fixture {
             config,
             api,
             entry,
-            reservations: Some([api_listener, entry_listener]),
             _egress: vec![east_task, west_task],
         }
     }
@@ -313,9 +313,8 @@ impl Fixture {
         )
         .unwrap();
     }
-    async fn start(&mut self) -> Process {
+    async fn start(&self) -> Process {
         self.write();
-        drop(self.reservations.take());
         let mut process =
             Process::start(&self.directory.path().join("config.yaml"), &["--no-reload"]);
         process.wait_for("Servers ready").await;
@@ -342,30 +341,6 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn fixture_reserves_distinct_listener_ports_until_startup() {
-    let mut fixture = Fixture::new().await;
-    assert_ne!(fixture.api.port(), fixture.entry.port());
-    for address in [fixture.api, fixture.entry] {
-        assert_eq!(
-            std::net::TcpListener::bind(("0.0.0.0", address.port()))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::AddrInUse
-        );
-    }
-    for _ in 0..2 {
-        let mut process = fixture.start().await;
-        assert!(fixture.reservations.is_none());
-        assert_eq!(
-            api(fixture.api, "GET", "/version", Value::Null).await.0,
-            200
-        );
-        drop(flow(fixture.entry, b'E').await);
-        fixture.stop(&mut process).await;
-    }
-}
-
-#[tokio::test]
 async fn url_test_routes_without_controller_and_can_be_removed_on_reload() {
     let mut fixture = Fixture::new().await;
     fixture
@@ -379,9 +354,9 @@ async fn url_test_routes_without_controller_and_can_be_removed_on_reload() {
     group["url"] = json!("http://probe.invalid/");
     group["interval"] = json!(1);
     group["timeout"] = json!(500);
-    group["client_chains"][0]["chain"][0]["address"] = json!(available_address().to_string());
+    group["client_chains"][0]["chain"][0]["address"] = json!(free_address().to_string());
     let mut process = fixture.start().await;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         loop {
             let result = shoes_test_support::wireguard::connect(
                 fixture.entry.port(),
@@ -420,7 +395,7 @@ async fn failed_activation_restores_control_generation_and_selection() {
         .clone();
     let live = fixture.config.clone();
     fixture.outbound_mut()["default"] = json!("west");
-    let partial = available_address();
+    let partial = free_address();
     fixture.config.as_array_mut().unwrap().extend([
         json!({"address":partial.to_string(), "protocol":{"type":"socks"}}),
         json!({"path":fixture.directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}),
@@ -605,14 +580,13 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
 #[tokio::test]
 async fn chain_choices_route_probe_and_restore_as_whole_paths() {
     let mut fixture = Fixture::new().await;
-    let (reservation, prefix) = reserve_address();
+    let prefix = free_address();
     let west = fixture.outbound_mut()["client_chains"][1]["chain"][0].clone();
     fixture.outbound_mut()["client_chains"][1] = json!({"name":"via-west","chain":["prefix",west]});
     fixture.config.as_array_mut().unwrap().extend([
         json!({"client_group":"prefix","client_chains":[{"name":"prefix-client","address":prefix.to_string(),"protocol":{"type":"socks"}}]}),
         json!({"name":"prefix-server","address":format!("0.0.0.0:{}", prefix.port()),"protocol":{"type":"socks"}}),
     ]);
-    drop(reservation);
     let mut process = fixture.start().await;
     let mut old = flow(fixture.entry, b'E').await;
     let node = api(fixture.api, "GET", "/proxies/via-west", Value::Null)
@@ -667,7 +641,7 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
     let generation = before["shoesGeneration"].as_u64().unwrap();
     let live = fixture.config.clone();
     fixture.outbound_mut()["client_chains"][1]["name"] = json!("via-west-candidate");
-    let partial = available_address();
+    let partial = free_address();
     fixture.config.as_array_mut().unwrap().extend([
         json!({"address":partial.to_string(), "protocol":{"type":"socks"}}),
         json!({"path":fixture.directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}),
@@ -728,7 +702,7 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
     process.signal(libc::SIGHUP);
     process.wait_for("Servers ready").await;
     let mut failed = timeout(
-        Duration::from_secs(3),
+        HANG_LIMIT,
         shoes_test_support::wireguard::connect(
             fixture.entry.port(),
             "192.0.2.100:80".parse().unwrap(),
@@ -785,8 +759,8 @@ async fn rule_level_chains_rotate_udp_payloads_over_only_eligible_paths() {
             .unwrap();
         let target = SocketAddr::from(([127, 0, 0, 1], direct.local_addr().port()));
         let trap = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let (prefix_reservation, prefix) = reserve_address();
-        let (last_reservation, last) = reserve_address();
+        let prefix = free_address();
+        let last = free_address();
         let protocol =
             json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000","udp_enabled":true});
         let entry = fixture
@@ -812,7 +786,6 @@ async fn rule_level_chains_rotate_udp_payloads_over_only_eligible_paths() {
                 {"mask":"0.0.0.0/0","action":"allow","override_address":format!("127.0.0.1:{}",relay.local_addr().port())}
             ]}),
         ]);
-        drop((prefix_reservation, last_reservation));
         let mut process = fixture.start().await;
         let mut retained = Vec::new();
         for suffix in [b"direct".as_slice(), b"relay", b"direct", b"relay"] {
@@ -861,8 +834,8 @@ async fn variable_length_udp_choices_pin_associations_and_fail_closed() {
     let direct = endpoint("direct").await.unwrap();
     let relay = endpoint("relay").await.unwrap();
     let target = SocketAddr::from(([127, 0, 0, 1], direct.local_addr().port()));
-    let (prefix_reservation, prefix) = reserve_address();
-    let (last_reservation, last) = reserve_address();
+    let prefix = free_address();
+    let last = free_address();
     let protocol =
         json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000","udp_enabled":true});
     fixture.outbound_mut()["client_chains"] = json!([
@@ -879,7 +852,6 @@ async fn variable_length_udp_choices_pin_associations_and_fail_closed() {
             {"mask":"0.0.0.0/0","action":"allow","override_address":format!("127.0.0.1:{}",relay.local_addr().port())}
         ]}),
     ]);
-    drop((prefix_reservation, last_reservation));
     let mut process = fixture.start().await;
     let chained = Socks5UdpAssociation::connect("127.0.0.1", fixture.entry.port())
         .await
@@ -1134,7 +1106,7 @@ async fn auth_errors_rules_providers_and_outbound_probes() {
 
 #[tokio::test]
 async fn controller_dispatch_preserves_preflight_and_error_ordering() {
-    let mut fixture = Fixture::new().await;
+    let fixture = Fixture::new().await;
     let mut process = fixture.start().await;
     let origin = "https://dashboard.example";
     for (method, status) in [("PUT", 204), ("TRACE", 403)] {
@@ -1416,7 +1388,7 @@ async fn udp_payload_totals_and_destination_cancellation_are_isolated() {
 
 #[tokio::test]
 async fn stalled_requests_release_shared_connection_budget() {
-    let mut fixture = Fixture::new().await;
+    let fixture = Fixture::new().await;
     let mut process = fixture.start().await;
     let mut subscriptions = Vec::new();
     for _ in 0..16 {
@@ -1438,7 +1410,7 @@ async fn stalled_requests_release_shared_connection_budget() {
         Ok(Err(_))
     ));
     assert!(matches!(
-        timeout(Duration::from_secs(17), stalled[0].read_u8()).await,
+        timeout(HANG_LIMIT, stalled[0].read_u8()).await,
         Ok(Err(_))
     ));
     drop(stalled);
@@ -1451,7 +1423,7 @@ async fn stalled_requests_release_shared_connection_budget() {
     let mut body = TcpStream::connect(fixture.api).await.unwrap();
     body.write_all(format!("PUT /proxies/outbound HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\nContent-Length: 100\r\n\r\n{{").as_bytes()).await.unwrap();
     let mut response = Vec::new();
-    timeout(Duration::from_secs(12), body.read_to_end(&mut response))
+    timeout(HANG_LIMIT, body.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -1470,13 +1442,13 @@ async fn stalled_requests_release_shared_connection_budget() {
 #[tokio::test]
 async fn websocket_ping_before_first_frame_preserves_snapshot() {
     use hyper_tungstenite::tungstenite::Message;
-    let mut fixture = Fixture::new().await;
+    let fixture = Fixture::new().await;
     let mut process = fixture.start().await;
     let mut ws = websocket_path(fixture.api, "/connections?interval=60000").await;
     ws.send(Message::Ping(b"before-first-frame".to_vec().into()))
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), async {
+    timeout(HANG_LIMIT, async {
         let mut pong = false;
         let mut snapshot = false;
         while !pong || !snapshot {
@@ -1501,7 +1473,7 @@ async fn websocket_ping_before_first_frame_preserves_snapshot() {
 
 #[tokio::test]
 async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
-    let mut fixture = Fixture::new().await;
+    let fixture = Fixture::new().await;
     let mut process = fixture.start().await;
     let mut live = flow(fixture.entry, b'E').await;
     let mut connections = websocket(fixture.api).await;
@@ -1513,7 +1485,7 @@ async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
     let mut samples = Vec::new();
     for socket in [&mut rates, &mut other_rates] {
         samples.push(
-            timeout(Duration::from_secs(3), async {
+            timeout(HANG_LIMIT, async {
                 loop {
                     let sample = frame(socket).await;
                     if sample["upTotal"] == 8 {
@@ -1531,7 +1503,7 @@ async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
     assert!(rate["up"].as_u64().unwrap() > 0);
     assert_eq!(frame(&mut memory).await["inuse"], 0);
     assert!(frame(&mut memory).await["inuse"].as_u64().unwrap() > 0);
-    let snapshot = timeout(Duration::from_secs(3), async {
+    let snapshot = timeout(HANG_LIMIT, async {
         loop {
             let snapshot = frame(&mut connections).await;
             if snapshot["uploadTotal"] == 8 && snapshot["downloadTotal"] == 8 {
@@ -1562,7 +1534,7 @@ async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
     assert_eq!(response.status(), 200);
     let mut body = response.into_body();
     for _ in 0..2 {
-        let frame = timeout(Duration::from_secs(3), body.frame())
+        let frame = timeout(HANG_LIMIT, body.frame())
             .await
             .unwrap()
             .unwrap()
@@ -1577,7 +1549,7 @@ async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
 
 #[tokio::test]
 async fn failed_save_keeps_routing_and_streams_real_logs_in_both_formats() {
-    let mut fixture = Fixture::new().await;
+    let fixture = Fixture::new().await;
     let mut process = fixture.start().await;
     let mut logs = websocket_path(fixture.api, "/logs?level=warning").await;
     let mut structured = websocket_path(fixture.api, "/logs?level=error&format=structured").await;
@@ -1638,6 +1610,14 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             exercise_udp: false,
         },
         ProtocolCase {
+            name: "websocket-socks",
+            server: json!({"type":"websocket", "targets":[{"protocol":{"type":"socks"}}]}),
+            client: json!({"type":"websocket", "protocol":{"type":"socks"}}),
+            tls_alpn: None,
+            quic: false,
+            exercise_udp: false,
+        },
+        ProtocolCase {
             name: "http",
             server: json!({"type":"http"}),
             client: json!({"type":"http"}),
@@ -1685,6 +1665,14 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             quic: false,
             exercise_udp: false,
         },
+        ProtocolCase {
+            name: "naive-override",
+            server: json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":["h2"], "override_rules":"allow-all-direct", "protocol":{"type":"naiveproxy", "users":[{"name":"test", "username":"test", "password":"test-secret"}]}}}),
+            client: json!({"type":"tls", "sni_hostname":"localhost", "verify":false, "alpn_protocols":["h2"], "protocol":{"type":"naiveproxy", "username":"test", "password":"test-secret"}}),
+            tls_alpn: None,
+            quic: false,
+            exercise_udp: false,
+        },
     ];
     for (name, exercise_udp) in [("shadowsocks", true), ("snell", true), ("trojan", false)] {
         let mut protocol = json!({"type":name, "password":"test-secret"});
@@ -1718,6 +1706,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             exercise_udp: false,
         });
     }
+    let mut wrong_types = Vec::new();
     for ProtocolCase {
         name,
         mut server,
@@ -1727,14 +1716,30 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         exercise_udp,
     } in protocols
     {
+        let expected_type = match name {
+            "socks" | "websocket-socks" => "Socks5",
+            "http" | "http2" => "HTTP",
+            "vless" | "h2mux" | "h1" | "h2" | "h3" => "VLESS",
+            "anytls" => "AnyTLS",
+            "naive" | "naive-override" => "NaiveProxy",
+            "shadowsocks" => "Shadowsocks",
+            "snell" => "Snell",
+            "trojan" => "Trojan",
+            _ => unreachable!("missing controller type for {name}"),
+        };
+        let expected_scope = match name {
+            "naive" => Some("(root):"),
+            "naive-override" => Some("(root/tls/default):"),
+            _ => None,
+        };
         if let Some(alpn) = tls_alpn {
             server = json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":[alpn], "protocol":server}});
             client = json!({"type":"tls", "sni_hostname":"localhost", "verify":false, "alpn_protocols":[alpn], "protocol":client});
         }
         let directory = tempfile::tempdir().unwrap();
-        let (controller_listener, controller) = reserve_address();
-        let (remote_listener, remote) = reserve_address();
-        let (entry_listener, entry) = reserve_address();
+        let controller = free_address();
+        let remote = free_address();
+        let entry = free_address();
         let server_path = directory.path().join("server.yaml");
         let client_path = directory.path().join("client.yaml");
         let mut server_config = json!([
@@ -1754,11 +1759,8 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         }
         std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap()).unwrap();
         std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap()).unwrap();
-        drop(controller_listener);
-        drop(remote_listener);
         let mut server = Process::start(&server_path, &["--no-reload"]);
         server.wait_for("Servers ready").await;
-        drop(entry_listener);
         let mut client = Process::start(&client_path, &["--no-reload"]);
         client.wait_for("Servers ready").await;
         let payload = vec![b'x'; 4096];
@@ -1766,7 +1768,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         let mut first_id = None;
         for _ in 0..2 {
             let mut stream = timeout(
-                Duration::from_secs(5),
+                HANG_LIMIT,
                 shoes_test_support::wireguard::connect(entry.port(), destination),
             )
             .await
@@ -1774,7 +1776,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             .unwrap();
             stream.write_all(&payload).await.unwrap();
             let mut bytes = vec![0; payload.len()];
-            timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+            timeout(HANG_LIMIT, stream.read_exact(&mut bytes))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1784,6 +1786,21 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
                 let snapshot = api(controller, "GET", "/connections", Value::Null).await.1;
                 let connections = snapshot["connections"].as_array().unwrap();
                 assert_eq!(connections.len(), 1, "{name}: {snapshot}");
+                if let Some(expected_scope) = expected_scope {
+                    assert!(
+                        connections[0]["rulePayload"]
+                            .as_str()
+                            .unwrap()
+                            .contains(expected_scope),
+                        "{name}: expected scope {expected_scope} in {snapshot}"
+                    );
+                }
+                let actual_type = connections[0]["metadata"]["type"].as_str().unwrap();
+                if actual_type != expected_type {
+                    wrong_types.push(format!(
+                        "{name} tcp: expected {expected_type}, got {actual_type}"
+                    ));
+                }
                 first_id = Some(connections[0]["id"].as_str().unwrap().to_owned());
             }
         }
@@ -1838,7 +1855,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             1,
             "{name}"
         );
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             streams[1].write_all(&payload).await.unwrap();
             let mut bytes = vec![0; payload.len()];
             streams[1].read_exact(&mut bytes).await.unwrap();
@@ -1878,13 +1895,10 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             .await
             .unwrap();
             assert_eq!(
-                timeout(
-                    Duration::from_secs(5),
-                    udp.send_to(destination, b"datagram")
-                )
-                .await
-                .unwrap_or_else(|_| panic!("{name} UDP receive timed out"))
-                .unwrap(),
+                timeout(HANG_LIMIT, udp.send_to(destination, b"datagram"))
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} UDP receive timed out"))
+                    .unwrap(),
                 b"datagram",
                 "{name}"
             );
@@ -1914,10 +1928,19 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
                 snapshot["connections"][0]["metadata"]["sourceIP"], "127.0.0.1",
                 "{name}"
             );
+            let actual_type = snapshot["connections"][0]["metadata"]["type"]
+                .as_str()
+                .unwrap();
+            if actual_type != expected_type {
+                wrong_types.push(format!(
+                    "{name} udp: expected {expected_type}, got {actual_type}"
+                ));
+            }
         }
         client.signal(libc::SIGTERM);
         server.signal(libc::SIGTERM);
         assert!(client.exit().await.success());
         assert!(server.exit().await.success());
     }
+    assert!(wrong_types.is_empty(), "{}", wrong_types.join("\n"));
 }

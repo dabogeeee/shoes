@@ -6,11 +6,11 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use serde_json::json;
-use shoes_test_support::certs::generate_test_cert_files;
 use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
 use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
 use shoes_test_support::test_servers::start_udp_echo_server_with_suffix;
+use shoes_test_support::{HANG_LIMIT, certs::generate_test_cert_files};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
@@ -18,7 +18,7 @@ const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 fn question(name: &str, kind: RecordType) -> Vec<u8> {
     let mut query = Message::query();
     query.metadata.id = 42;
-    query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+    query.add_query(Query::new(Name::from_ascii(name).unwrap(), kind));
     query.to_vec().unwrap()
 }
 
@@ -35,11 +35,8 @@ async fn send(
         )
         .await?;
     let mut bytes = [0; 65536];
-    let (len, relay) = tokio::time::timeout(
-        Duration::from_secs(5),
-        association.socket().recv_from(&mut bytes),
-    )
-    .await??;
+    let (len, relay) =
+        tokio::time::timeout(HANG_LIMIT, association.socket().recv_from(&mut bytes)).await??;
     assert_eq!(relay, association.relay_addr());
     let header = encode_udp_datagram(&target, b"")?;
     assert!(
@@ -112,7 +109,7 @@ async fn udp_case(protocol: &str) -> Result<()> {
     let mut ports = PortHelper::new();
     let quic = matches!(protocol, "hysteria2" | "tuic");
     let (_, ingress_port) = if quic {
-        ports.get_quic_listener_port()
+        ports.get_port()
     } else {
         ports.get_localhost_listener_port()
     };
@@ -318,9 +315,9 @@ async fn xudp_hostname_case(protocol: &str) -> Result<()> {
                 let (len, peer) = packet?;
                 let mut response = Message::from_vec(&bytes[..len])?.into_response();
                 let query = &response.queries[0];
-                assert_eq!(query.name(), &Name::from_ascii("dns-only.example.com.")?);
-                if query.query_type() == RecordType::A {
-                    response.add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A::new(127,0,0,1))));
+                assert_eq!(query.name, Name::from_ascii("dns-only.example.com.")?);
+                if query.query_type == RecordType::A {
+                    response.add_answer(Record::from_rdata(query.name.clone(), 60, RData::A(A::new(127,0,0,1))));
                     answered = true;
                 }
                 dns.send_to(&response.to_vec()?, peer).await?;
@@ -380,14 +377,14 @@ async fn h2mux_udp_fake_dns() -> Result<()> {
 #[tokio::test]
 async fn port_53_interception_does_not_probe_or_forward_non_dns() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (enabled, payload) in [
             (false, vec![0, 3, 1, 2, 3]),
             (true, vec![0, 3, 1, 2, 3]),
             (true, b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\n\r\n".to_vec()),
         ] {
-            let tcp = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-            let echo_port = tcp.local_addr()?.port();
+            let echo_port = shoes_test_support::free_port();
+            let tcp = tokio::net::TcpListener::bind(("0.0.0.0", echo_port)).await?;
             let udp = tokio::net::UdpSocket::bind(("0.0.0.0", echo_port)).await?;
             let upstream = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
             let calls = Arc::new(AtomicUsize::new(0));

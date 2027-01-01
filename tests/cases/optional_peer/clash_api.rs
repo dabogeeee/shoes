@@ -7,18 +7,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
-use shoes_test_support::process::ProcessGuard;
+use shoes_test_support::{HANG_LIMIT, process::ProcessGuard};
 use tokio_util::task::AbortOnDropHandle;
 
 const SECRET: &str = "controller-differential-test";
-
-fn address() -> SocketAddr {
-    std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .map(|address| SocketAddr::from(([127, 0, 0, 1], address.port())))
-        .unwrap()
-}
 
 async fn request(
     address: SocketAddr,
@@ -27,7 +19,7 @@ async fn request(
     body: Value,
     authenticated: bool,
 ) -> (u16, Value) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -70,7 +62,7 @@ async fn request(
 }
 
 async fn ready(address: SocketAddr, process: &mut ProcessGuard) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),
@@ -109,7 +101,7 @@ async fn start_shoes(path: &Path) -> ProcessGuard {
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), started)
+    tokio::time::timeout(HANG_LIMIT, started)
         .await
         .expect("Shoes forwarding activation timed out")
         .expect("Shoes exited before forwarding activation");
@@ -117,7 +109,7 @@ async fn start_shoes(path: &Path) -> ProcessGuard {
 }
 
 async fn proxy_ready(address: SocketAddr, name: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while request(
             address,
             "GET",
@@ -138,7 +130,7 @@ async fn proxy_ready(address: SocketAddr, name: &str) {
 async fn forwarding_ready(socks: SocketAddr, target: SocketAddr, process: &mut ProcessGuard) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Mihomo publishes its catalog/listeners before the tunnel leaves its loading state.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),
@@ -169,8 +161,8 @@ async fn clash_api_pinned_mihomo_contract() {
         "set SHOES_TEST_MIHOMO_BIN to Mihomo built at 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f",
     );
     let directory = tempfile::tempdir().unwrap();
-    let shoes = address();
-    let mihomo = address();
+    let shoes = shoes_test_support::free_address();
+    let mihomo = shoes_test_support::free_address();
     let shoes_config = directory.path().join("shoes.yaml");
     let mihomo_config = directory.path().join("mihomo.yaml");
     std::fs::write(
@@ -295,10 +287,10 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
     let udp_target = SocketAddr::from(([127, 0, 0, 1], udp.local_addr().port()));
     for protocol in ["tuic", "hysteria2"] {
         let directory = tempfile::tempdir().unwrap();
-        let controller = address();
-        let remote = address();
-        let socks = address();
-        let mihomo_api = address();
+        let controller = shoes_test_support::free_address();
+        let remote = shoes_test_support::free_address();
+        let socks = shoes_test_support::free_address();
+        let mihomo_api = shoes_test_support::free_address();
         let shoes_path = directory.path().join("shoes.yaml");
         let mihomo_path = directory.path().join("mihomo.yaml");
         let mut server = json!({"type":protocol, "password":"quic-test-password"});
@@ -334,7 +326,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
         let mut first_id = None;
         for _ in 0..2 {
             let mut stream = tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG_LIMIT,
                 shoes_test_support::wireguard::connect(socks.port(), tcp_target),
             )
             .await
@@ -342,7 +334,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             .unwrap();
             stream.write_all(b"payload").await.unwrap();
             let mut reply = [0; 7];
-            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut reply))
                 .await
                 .unwrap()
                 .unwrap();
@@ -360,13 +352,10 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             .await
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                association.send_to(udp_target, b"datagram")
-            )
-            .await
-            .unwrap()
-            .unwrap(),
+            tokio::time::timeout(HANG_LIMIT, association.send_to(udp_target, b"datagram"))
+                .await
+                .unwrap()
+                .unwrap(),
             b"datagram",
             "{protocol}"
         );
@@ -423,7 +412,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             2,
             "{protocol}"
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             streams[1].write_all(b"payload").await.unwrap();
             let mut reply = [0; 7];
             streams[1].read_exact(&mut reply).await.unwrap();

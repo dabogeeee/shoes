@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use shoes_test_support::HANG_LIMIT;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
     let (sender, receiver) = factory.0.unwrap();
@@ -34,7 +34,7 @@ async fn receive_at_least(
     count: usize,
 ) -> Vec<(Vec<u8>, SocketAddr)> {
     let mut packets = Vec::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while packets.len() < count {
             receiver
                 .recv_many_from(buffer, pool, &mut packets)
@@ -146,7 +146,7 @@ async fn ip_source_drains_batches_and_gates_under_udp_congestion() {
     // does not deadlock when GotaTun drops packets internally before UDP completes.
     let second_batch: Vec<_> = source.recv(&mut pool).await.unwrap().collect();
     assert_eq!(second_batch.len(), CONGESTED_BATCH);
-    let recovered = tokio::time::timeout(Duration::from_secs(1), source.recv(&mut pool))
+    let recovered = tokio::time::timeout(HANG_LIMIT, source.recv(&mut pool))
         .await
         .expect("TxGate stalled without UDP completions")
         .unwrap();
@@ -162,7 +162,7 @@ async fn ip_source_drains_batches_and_gates_under_udp_congestion() {
         assert!(futures::poll!(&mut recv).is_pending());
         drop(sender);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), recv)
+            tokio::time::timeout(HANG_LIMIT, recv)
                 .await
                 .expect("IpSource did not exit on output close")
                 .err()
@@ -201,11 +201,10 @@ async fn single_send_to_round_trips_via_raw_writable_path() {
         .await
         .unwrap();
     let mut pool = PacketBufPool::new(4);
-    let (received, source) =
-        tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut pool))
-            .await
-            .unwrap()
-            .unwrap();
+    let (received, source) = tokio::time::timeout(HANG_LIMIT, receiver.recv_from(&mut pool))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&*received, b"single-datagram");
     assert_eq!(source, local);
 }
@@ -283,7 +282,7 @@ async fn empty_and_truncated_datagrams_do_not_stall_or_fail_batched_receive() {
     peer.send_to(&[], local).unwrap();
     assert!(
         tokio::time::timeout(
-            Duration::from_millis(100),
+            std::time::Duration::from_millis(100),
             receiver.recv_many_from(&mut buffer, &mut pool, &mut Vec::new())
         )
         .await
@@ -351,6 +350,7 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
         ipv6: false,
         gate: Arc::new(TxGate::new()),
         receive_errors: AtomicUsize::new(0),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         send_errors: AtomicUsize::new(0),
     };
     assert!(socket.retry_receive(&io::Error::from(io::ErrorKind::Interrupted)));
@@ -379,33 +379,36 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
     }
     assert_eq!(socket.receive_errors.load(Ordering::Relaxed), 6);
 
-    for errno in [
-        libc::EHOSTUNREACH,
-        libc::ENETUNREACH,
-        libc::ECONNREFUSED,
-        libc::EMSGSIZE,
-        libc::EPERM,
-        libc::EACCES,
-        libc::EINVAL,
-        libc::EADDRNOTAVAIL,
-        libc::EAFNOSUPPORT,
-        libc::ENOBUFS,
-        libc::ENOMEM,
-        libc::ENETDOWN,
-        libc::EHOSTDOWN,
-    ] {
-        assert!(
-            socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
-            "errno {errno} should drop only the failing datagram"
-        );
-    }
-    assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        for errno in [
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ECONNREFUSED,
+            libc::EMSGSIZE,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EINVAL,
+            libc::EADDRNOTAVAIL,
+            libc::EAFNOSUPPORT,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+        ] {
+            assert!(
+                socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should drop only the failing datagram"
+            );
+        }
+        assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
 
-    for errno in [libc::EBADF, libc::ENOTSOCK] {
-        assert!(
-            !socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
-            "errno {errno} should remain fatal on send"
-        );
+        for errno in [libc::EBADF, libc::ENOTSOCK] {
+            assert!(
+                !socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should remain fatal on send"
+            );
+        }
+        assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
     }
-    assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
 }

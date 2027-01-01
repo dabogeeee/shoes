@@ -5,6 +5,7 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Edns, Query};
 use hickory_resolver::proto::rr::Name;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 
 use crate::dns::{DnsContext, build_dns_registry};
 
@@ -17,7 +18,7 @@ fn request(name: &str, kind: RecordType) -> Message {
     request.metadata.id = 123;
     request.metadata.recursion_desired = true;
     request.metadata.checking_disabled = true;
-    request.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+    request.add_query(Query::new(Name::from_ascii(name).unwrap(), kind));
     request
 }
 
@@ -252,7 +253,7 @@ async fn hosts_malformed_mapped_queries_never_fall_through() {
             5 => {
                 query.queries.insert(
                     0,
-                    Query::query(Name::from_ascii("unmapped.test").unwrap(), RecordType::A),
+                    Query::new(Name::from_ascii("unmapped.test").unwrap(), RecordType::A),
                 );
                 ResponseCode::FormErr
             }
@@ -695,7 +696,7 @@ async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
     );
     let chain = build_direct_chain_group(resolver.clone());
     let target = NetLocation::from_str(&format!("proxy.invalid:{port}"), None).unwrap();
-    let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, accepted) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(
             chain.connect_tcp(target.into(), &resolver),
             listener.accept()

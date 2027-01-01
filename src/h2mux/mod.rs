@@ -10,28 +10,17 @@
 //! 2. HTTP/2 layer: Stream multiplexing via standard HTTP/2 framing
 //! 3. Stream layer: Destination addressing for each logical stream
 //!
-//! ## Usage
-//!
-//! As a client handler wrapper:
-//! ```ignore
-//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options);
-//! ```
-//!
-//! As a server handler:
-//! ```ignore
-//! // Detected via magic destination "sp.mux.sing-box.arpa:444"
-//! ```
+//! Servers detect it by the magic destination `sp.mux.sing-box.arpa:444`.
 
 mod activity_tracked_stream;
-mod activity_tracker;
 mod h2mux_client_handler;
+mod h2mux_client_pool;
 mod h2mux_client_session;
 mod h2mux_client_stream;
 mod h2mux_padding;
 pub mod h2mux_protocol;
 mod h2mux_server_session;
 mod h2mux_server_stream;
-mod h2mux_stream;
 
 // Re-exports for external use
 pub use h2mux_client_handler::H2MuxClientHandler;
@@ -68,9 +57,11 @@ impl MuxProtocol {
     }
 }
 
-/// Configuration options for h2mux.
-#[derive(Debug, Clone, Default)]
-pub struct H2MuxOptions {
-    /// Enable padding
-    pub padding: bool,
+/// Decides when a new client stream shares a connection and when it opens another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReuseLimits {
+    /// Opens another connection once all have `min_streams` streams, up to `max` connections.
+    Connections { max: usize, min_streams: usize },
+    /// Opens another connection once all have `max` streams.
+    Streams { max: usize },
 }

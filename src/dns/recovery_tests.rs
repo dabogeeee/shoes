@@ -10,6 +10,7 @@ use hickory_resolver::proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RData, Record, RecordType, rdata::A},
 };
+use shoes_test_support::HANG_LIMIT;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
@@ -29,7 +30,8 @@ enum Reply {
     ServFail,
     Slow,
     BadH2,
-    Refused,
+    RefusedStream,
+    DnsRefused,
     GoAwaySlow,
 }
 
@@ -111,6 +113,8 @@ impl DohFixture {
                             let mut replies = tokio::task::JoinSet::new();
                             let mut poisoned = false;
                             while let Some(Ok((request, mut respond))) = h2.accept().await {
+                                assert_eq!(request.method(), http::Method::POST);
+                                assert!(request.uri().query().is_none());
                                 requests.fetch_add(1, Ordering::SeqCst);
                                 let mode = reply.load(Ordering::SeqCst);
                                 if mode == Reply::Close as u8 {
@@ -120,7 +124,7 @@ impl DohFixture {
                                     respond.send_reset(h2::Reason::CANCEL);
                                     continue;
                                 }
-                                if mode == Reply::Refused as u8 {
+                                if mode == Reply::RefusedStream as u8 {
                                     reply.store(Reply::Answer as u8, Ordering::SeqCst);
                                     respond.send_reset(h2::Reason::REFUSED_STREAM);
                                     continue;
@@ -133,7 +137,9 @@ impl DohFixture {
                                 replies.spawn(async move {
                                     let mut body = request.into_body();
                                     let mut bytes = Vec::new();
-                                    while let Some(Ok(data)) = body.data().await {
+                                    while let Some(chunk) = body.data().await {
+                                        // A canceled stream can end before its DNS message is complete.
+                                        let Ok(data) = chunk else { return };
                                         bytes.extend_from_slice(&data);
                                         body.flow_control().release_capacity(data.len()).unwrap();
                                     }
@@ -142,6 +148,8 @@ impl DohFixture {
                                         reply.metadata.response_code = ResponseCode::NXDomain;
                                     } else if mode == Reply::ServFail as u8 {
                                         reply.metadata.response_code = ResponseCode::ServFail;
+                                    } else if mode == Reply::DnsRefused as u8 {
+                                        reply.metadata.response_code = ResponseCode::Refused;
                                     } else if mode != Reply::NoData as u8 {
                                         reply.add_answer(Record::from_rdata(
                                             reply.queries[0].name.clone(), 0, RData::A(A::new(192, 0, 2, 42)),
@@ -150,7 +158,11 @@ impl DohFixture {
                                     if mode == Reply::Slow as u8 || mode == Reply::GoAwaySlow as u8 {
                                         tokio::time::sleep(Duration::from_millis(80)).await;
                                     }
-                                    let bytes = reply.to_vec().unwrap();
+                                    let bytes = if mode == Reply::HttpError as u8 {
+                                        b"private upstream diagnostics".to_vec()
+                                    } else {
+                                        reply.to_vec().unwrap()
+                                    };
                                     let response = http::Response::builder()
                                         .status(if mode == Reply::HttpError as u8 { 503 } else { 200 })
                                         .header("content-type", "application/dns-message")
@@ -313,7 +325,7 @@ fn doh_resolver(
 
 fn query(sequence: usize) -> Vec<u8> {
     let mut message = Message::query();
-    message.add_query(Query::query(
+    message.add_query(Query::new(
         Name::from_ascii(format!("query{sequence}.example.")).unwrap(),
         RecordType::A,
     ));
@@ -363,7 +375,9 @@ async fn doh_refused_stream_is_retried_but_cancel_remains_stream_local() {
         let fixture = DohFixture::start().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
-        fixture.reply.store(Reply::Refused as u8, Ordering::SeqCst);
+        fixture
+            .reply
+            .store(Reply::RefusedStream as u8, Ordering::SeqCst);
         if lookup {
             resolver
                 .resolve_location(&NetLocation::from_str("refused.example:80", None).unwrap())
@@ -401,11 +415,15 @@ async fn doh_refused_stream_is_retried_but_cancel_remains_stream_local() {
 }
 
 #[tokio::test]
-async fn doh_pooled_lookup_keeps_terminal_response_errors_and_reuses_the_connection() {
-    use hickory_resolver::config::{
-        ConnectionConfig, NameServerConfig, ResolverConfig, ServerOrderingStrategy,
-    };
-    for mode in [Reply::Reset, Reply::HttpError] {
+async fn doh_pooled_lookup_fails_over_on_dns_errors_but_keeps_http_and_stream_errors_terminal() {
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig, ServerOrderingStrategy};
+    use hickory_resolver::net::ConnectionConfig;
+    for mode in [
+        Reply::Reset,
+        Reply::HttpError,
+        Reply::ServFail,
+        Reply::DnsRefused,
+    ] {
         let first = DohFixture::start().await;
         let second = DohFixture::start().await;
         let servers = [first.address, second.address]
@@ -438,22 +456,51 @@ async fn doh_pooled_lookup_keeps_terminal_response_errors_and_reuses_the_connect
             options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
             options.attempts = 2;
             builder
+                .with_network(crate::dns::HickoryResolverOptions::default().network_config())
                 .with_tls_config(crate::rustls_config_util::create_dns_client_config())
                 .build()
                 .unwrap()
         });
         resolver.lookup_ip("warm.example.").await.unwrap();
         first.reply.store(mode as u8, Ordering::SeqCst);
-        let error = resolver.lookup_ip("terminal.example.").await.unwrap_err();
-        assert!(!error.to_string().contains("no connections available"));
+        let result = resolver.lookup_ip("failure.example.").await;
+        if matches!(mode, Reply::ServFail | Reply::DnsRefused) {
+            let answer = result.unwrap();
+            assert_eq!(answer.iter().next(), Some("192.0.2.42".parse().unwrap()));
+            assert_eq!(second.requests.load(Ordering::SeqCst), 1);
+        } else {
+            let error = result.unwrap_err();
+            assert!(!error.to_string().contains("no connections available"));
+            if matches!(mode, Reply::HttpError) {
+                assert!(error.to_string().contains("503"), "{error:?}");
+                assert!(!format!("{error:?}").contains("private upstream diagnostics"));
+            }
+            assert_eq!(second.requests.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(first.requests.load(Ordering::SeqCst), 2);
-        assert_eq!(second.requests.load(Ordering::SeqCst), 0);
         first.reply.store(Reply::Answer as u8, Ordering::SeqCst);
-        resolver.lookup_ip("after-terminal.example.").await.unwrap();
+        resolver.lookup_ip("after-failure.example.").await.unwrap();
+        assert_eq!(first.requests.load(Ordering::SeqCst), 3);
         assert_eq!(first.connections.load(Ordering::SeqCst), 1);
         provider.retire();
         first.wait_closed().await;
+        second.wait_closed().await;
     }
+}
+
+#[tokio::test]
+async fn doh_lookup_timeout_closes_the_socket_while_the_pool_is_idle() {
+    let fixture = DohFixture::start().await;
+    let resolver = fixture.resolver_with_attempts(0);
+    let location = NetLocation::from_str("stalled.example.:80", None).unwrap();
+    fixture.stall.store(true, Ordering::SeqCst);
+    let error = resolver.resolve_location(&location).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error:?}");
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    fixture.wait_closed().await;
+    fixture.stall.store(false, Ordering::SeqCst);
+    resolver.resolve_location(&location).await.unwrap();
+    assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -472,7 +519,7 @@ async fn doh_lookup_retirement_reaches_the_driver_after_goaway() {
             .resolve_location(&NetLocation::from_str("drain.example:80", None).unwrap())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.requests.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
         }
@@ -521,7 +568,7 @@ async fn doh_concurrent_failures_rebuild_only_for_subsequent_queries() {
             }
         });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while let Some(result) = queries.join_next().await {
             assert!(result.unwrap().is_err());
         }
@@ -536,7 +583,7 @@ async fn doh_concurrent_failures_rebuild_only_for_subsequent_queries() {
         let resolver = resolver.clone();
         queries.spawn(async move { resolver.exchange(query(index)).await });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while let Some(result) = queries.join_next().await {
             result.unwrap().unwrap();
         }
@@ -577,7 +624,7 @@ async fn doh_explicit_retirement_cancels_a_shared_tls_handshake() {
 
 #[tokio::test]
 async fn doh_stalled_body_retires_active_socket_and_recovers_without_network_change() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let resolver = fixture.resolver();
         resolver.exchange(query(0)).await.unwrap();
@@ -646,7 +693,7 @@ async fn doh_raw_goaway_eviction_does_not_abort_an_accepted_response() {
         .store(Reply::GoAwaySlow as u8, Ordering::SeqCst);
     let active = resolver.clone();
     let draining = tokio::spawn(async move { active.exchange(query(1)).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.requests.load(Ordering::SeqCst) != 2 {
             tokio::task::yield_now().await;
         }
@@ -670,9 +717,7 @@ async fn doh_raw_goaway_eviction_does_not_abort_an_accepted_response() {
 
 #[tokio::test]
 async fn doh_lookup_preserves_connection_refused_instead_of_no_connections() {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    drop(listener);
+    let address = shoes_test_support::free_address();
     let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
         bootstrap.clone(),
@@ -742,7 +787,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
                 assert_eq!(fixture.builds.load(Ordering::SeqCst), builds);
                 if crate::resolver::dns_caller_deadline(&error) {
                     // A caller clip does not retire a healthy transport generation.
-                    tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::time::timeout(HANG_LIMIT, async {
                         while fixture.live.load(Ordering::SeqCst) > 1 {
                             tokio::task::yield_now().await;
                         }
@@ -769,8 +814,8 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
 
 #[tokio::test]
 async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let fixture = DohFixture::start().await;
+    tokio::time::timeout(HANG_LIMIT, async {
+        let fixture = DohFixture::start_for_recovery().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
         fixture.reply.store(Reply::Slow as u8, Ordering::SeqCst);
@@ -784,8 +829,12 @@ async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection
         drop(abandoned);
         let (healthy, short) = tokio::join!(healthy, short);
         healthy.unwrap();
-        assert_eq!(short.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let error = short.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(crate::resolver::dns_caller_deadline(&error), "{error:?}");
+        fixture.reply.store(Reply::Answer as u8, Ordering::SeqCst);
         resolver.exchange(query(4)).await.unwrap();
+        assert_eq!(fixture.builds.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.live.load(Ordering::SeqCst), 1);
     })
@@ -795,7 +844,7 @@ async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection
 
 #[tokio::test]
 async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_transport() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
@@ -803,6 +852,7 @@ async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_trans
             (Reply::NxDomain, Some(ResponseCode::NXDomain)),
             (Reply::NoData, Some(ResponseCode::NoError)),
             (Reply::ServFail, Some(ResponseCode::ServFail)),
+            (Reply::DnsRefused, Some(ResponseCode::Refused)),
             (Reply::HttpError, None),
             (Reply::Reset, None),
         ]
@@ -838,7 +888,7 @@ async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_trans
 
 #[tokio::test]
 async fn doh_close_and_goaway_allow_new_connections() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for mode in [Reply::Close, Reply::GoAway] {
             let fixture = DohFixture::start().await;
             let resolver = fixture.resolver();
@@ -868,7 +918,7 @@ async fn doh_close_and_goaway_allow_new_connections() {
 
 #[tokio::test]
 async fn doh_untrusted_certificate_preserves_cause_without_hidden_retries() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
@@ -921,7 +971,7 @@ async fn retiring_one_doh_resolver_does_not_stop_another() {
     retired.exchange(query(0)).await.unwrap();
     healthy.exchange(query(1)).await.unwrap();
     retired.retire();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.live.load(Ordering::SeqCst) != 1 {
             tokio::task::yield_now().await;
         }

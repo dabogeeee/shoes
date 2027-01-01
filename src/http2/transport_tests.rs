@@ -10,10 +10,32 @@ use std::{
 
 use bytes::Bytes;
 use futures::task::AtomicWaker;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use super::TransportErrors;
 use crate::async_stream::{AsyncPing, AsyncStream};
+
+/// Keeps the connection busy, then brackets the receive-idle and PONG deadlines on a paused clock.
+pub(crate) async fn check_receive_idle(
+    mut peer: tokio::io::DuplexStream,
+    ready: impl Fn() -> bool,
+) {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+    const WINDOW_UPDATE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    peer.write_all(SETTINGS).await.unwrap();
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        peer.write_all(WINDOW_UPDATE).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(44)).await;
+    assert!(ready());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!ready());
+}
 
 struct ErrorIo {
     error: fn() -> io::Error,
@@ -242,7 +264,7 @@ async fn forced_failure_preserves_kind_source_and_first_terminal_event() {
 
 #[tokio::test]
 async fn forced_failure_does_not_replace_a_remote_stream_reset() {
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, peer) = tokio::io::duplex(8192);
         let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut connection = h2::server::handshake(peer).await.unwrap();
@@ -453,12 +475,13 @@ pub(crate) fn cases() -> Vec<(fn() -> io::Error, bool)> {
 
 #[tokio::test]
 async fn established_streams_share_transport_cause_but_not_remote_resets() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (make_error, local) in cases() {
             let (client, fault, mut sends, driver) = peer(make_error);
-            let mut session = crate::http2::client::H2ClientSession::new(Box::new(client))
-                .await
-                .unwrap();
+            let mut session =
+                crate::http2::client::H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                    .await
+                    .unwrap();
             let mut streams = Vec::new();
             let mut peers = Vec::new();
             for _ in 0..3 {

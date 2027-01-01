@@ -3,6 +3,7 @@ use crate::http2::client::H2ClientSession;
 use crate::resolver::NativeResolver;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Peer {
@@ -13,7 +14,7 @@ struct Peer {
 #[tokio::test]
 async fn fake_dns_adapter_contract() {
     use crate::tcp::ingress::tests::FakeTcpCase;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for case in [
             FakeTcpCase::Dns,
             FakeTcpCase::Tls,
@@ -30,7 +31,9 @@ async fn fake_dns_adapter_contract() {
                 selector,
                 resolver,
             )));
-            let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                .await
+                .unwrap();
             let (response, mut stream) = session.open(connect(&target.to_string())).await.unwrap();
             if case == FakeTcpCase::Unknown {
                 assert_eq!(response.status, StatusCode::BAD_GATEWAY);
@@ -61,14 +64,16 @@ async fn fake_dns_adapter_contract() {
 
 #[tokio::test]
 async fn reply_gated_sniff_routes_and_replays_after_early_data() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut tasks = JoinSet::new();
         let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         let (selector, resolver) =
             crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
         let (client, transport) = tokio::io::duplex(8192);
         let server = tokio::spawn(serve(Box::new(transport), None, selector, resolver));
-        let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+            .await
+            .unwrap();
         let (response, mut stream) = session
             .open(connect(crate::tcp::ingress::tests::TARGET))
             .await
@@ -99,7 +104,7 @@ impl Drop for Peer {
 async fn sniff_failures_reset_after_success_without_a_second_response() {
     for sniff in [false, true] {
         for blocked in [false, true] {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let (client, transport) = tokio::io::duplex(8192);
                 let server = tokio::spawn(serve(
                     Box::new(transport),
@@ -107,7 +112,9 @@ async fn sniff_failures_reset_after_success_without_a_second_response() {
                     crate::tcp::ingress::tests::failure_selector(sniff, blocked),
                     Arc::new(NativeResolver::new()),
                 ));
-                let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+                let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                    .await
+                    .unwrap();
                 let (response, mut stream) = session
                     .open(connect(crate::tcp::ingress::tests::TARGET))
                     .await
@@ -184,7 +191,9 @@ async fn peer(auth: bool, mixed: bool, resolver: Arc<dyn Resolver>, blocked: boo
         session.await;
     });
     Peer {
-        session: H2ClientSession::new(Box::new(client)).await.unwrap(),
+        session: H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+            .await
+            .unwrap(),
         server,
     }
 }
@@ -246,7 +255,7 @@ async fn late_data_observes_reset_retention_independently_of_stream_admission() 
             respond.send_reset(h2::Reason::CANCEL);
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         client
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
             .await
@@ -428,17 +437,14 @@ async fn connect_racing_idle_goaway_is_not_cut_off_by_the_shutdown_deadline() {
 
 #[tokio::test]
 async fn authenticated_tunnel_survives_another_streams_wrong_credentials() {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        accepted_tunnel_survives_graceful_shutdown(true),
-    )
-    .await
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, accepted_tunnel_survives_graceful_shutdown(true))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn final_upload_data_survives_graceful_goaway() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let upstream = tokio::spawn(async move {
@@ -507,7 +513,9 @@ async fn reset_cancels_a_relay_blocked_on_upstream() {
             .unwrap();
         while connection.accept().await.is_some() {}
     });
-    let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+    let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+        .await
+        .unwrap();
     let (_, mut client) = session.open(connect("example.com:443")).await.unwrap();
     let (upstream, _stalled) = tokio::io::duplex(1);
     let relay = tokio::spawn(relay(
@@ -573,8 +581,8 @@ async fn unread_upload_does_not_exhaust_connection_credit() {
     }
     let mut first_send = first_send;
     tokio::time::timeout(
-        Duration::from_secs(1),
-        write(&mut first_send, super::super::STREAM_WINDOW as usize),
+        HANG_LIMIT,
+        write(&mut first_send, super::super::SERVER_STREAM_WINDOW as usize),
     )
     .await
     .unwrap();
@@ -582,7 +590,7 @@ async fn unread_upload_does_not_exhaust_connection_credit() {
     let (second_response, mut second_send) = sender
         .send_request(connect("pending.test:443"), false)
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), write(&mut second_send, 1))
+    tokio::time::timeout(HANG_LIMIT, write(&mut second_send, 1))
         .await
         .unwrap();
     drop((first_response, first_send, second_response, second_send));
@@ -746,7 +754,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         assert!(other.open(connect("pending.test:443")).await.is_err());
         assert_eq!(resources::snapshot().streams.active, 1);
     }
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while resources::snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
@@ -762,7 +770,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         }
         peer.server.abort();
     }
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while resources::snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
@@ -773,9 +781,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
 
 #[tokio::test]
 async fn non_connect_and_failed_dial_do_not_receive_success() {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-    drop(listener);
+    let target = shoes_test_support::free_address().to_string();
     let mut peer = peer(false, true, Arc::new(NativeResolver::new()), false).await;
     let request = Request::builder()
         .uri("https://example.com/")
@@ -790,7 +796,7 @@ async fn non_connect_and_failed_dial_do_not_receive_success() {
 
 #[tokio::test]
 async fn concurrent_tunnels_preserve_banners_half_close_and_reset_isolation() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let server = tokio::spawn(async move {
@@ -905,12 +911,9 @@ async fn reset_and_connection_teardown_cancel_pending_setup() {
                 peer.server.abort();
             }
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            resolver.dropped.notified(),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, resolver.dropped.notified())
+            .await
+            .unwrap();
     }
 }
 
@@ -961,7 +964,9 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
                 });
                 while connection.accept().await.is_some() {}
             });
-            let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                .await
+                .unwrap();
             let (response, mut stream) = session
                 .open(connect(crate::tcp::ingress::tests::TARGET))
                 .await
@@ -998,7 +1003,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
 
 #[tokio::test]
 async fn concurrent_streams_keep_independent_http_host_routes() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut upstreams = JoinSet::new();
@@ -1037,7 +1042,9 @@ async fn concurrent_streams_keep_independent_http_host_routes() {
             selector,
             resolver,
         )));
-        let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
+        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+            .await
+            .unwrap();
         let mut second_session = session.clone();
         let (first, second) = tokio::join!(
             session.open(connect(crate::tcp::ingress::tests::TARGET)),

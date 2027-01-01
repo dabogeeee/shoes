@@ -1,5 +1,7 @@
-use crate::{Process, available_address, reserve_address};
+use crate::Process;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
+use shoes_test_support::free_address;
 use std::{process::Command, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -8,7 +10,7 @@ use tokio::time::timeout;
 #[tokio::test]
 async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
     use std::os::unix::fs::PermissionsExt;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state");
         std::fs::create_dir(&state).unwrap();
@@ -23,15 +25,13 @@ async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
         })).unwrap()).unwrap();
         std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let path = directory.path().join("config.yaml");
-        let (challenge_listener, challenge) = reserve_address();
-        let (proxy_listener, proxy) = reserve_address();
+        let challenge = free_address();
+        let proxy = free_address();
         std::fs::write(&path, serde_yaml::to_string(&json!([
             {"certificate_source": "managed", "type": "acme", "domains": ["proxy.test"], "directory_url": url,
              "state_dir": state, "challenge": {"type": "http01", "listen": [challenge.to_string()]}},
             {"address": proxy.to_string(), "protocol": {"type": "socks"}}
         ])).unwrap()).unwrap();
-        drop(challenge_listener);
-        drop(proxy_listener);
         let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
             .args(["-t", "1"]).arg(&path).env_remove("RUST_LOG")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -55,7 +55,7 @@ async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
 
 #[tokio::test]
 async fn certificate_failures_are_visible_with_default_logging() {
-    timeout(Duration::from_secs(12), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let pair = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
         let cert = directory.path().join("cert.pem");
@@ -78,8 +78,8 @@ async fn certificate_failures_are_visible_with_default_logging() {
             stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
         });
         let path = directory.path().join("config.yaml");
-        let (challenge_listener, challenge) = reserve_address();
-        let (proxy_listener, proxy) = reserve_address();
+        let challenge = free_address();
+        let proxy = free_address();
         std::fs::write(&path, serde_yaml::to_string(&json!([
             {"certificate_source": "files", "type": "files", "cert": cert, "key": key},
             {"certificate_source": "managed", "type": "acme", "domains": ["proxy.test"], "directory_url": url,
@@ -87,8 +87,6 @@ async fn certificate_failures_are_visible_with_default_logging() {
             {"address": proxy.to_string(), "protocol": {"type": "tls", "default_tls_target": {
                 "certificate_source": "files", "protocol": {"type": "socks"}}}}
         ])).unwrap()).unwrap();
-        drop(challenge_listener);
-        drop(proxy_listener);
         let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
             .args(["-t", "1"]).arg(&path).env_remove("RUST_LOG")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -113,7 +111,7 @@ async fn legacy_file_references_rotate_without_triggering_config_reload() {
 }
 
 async fn rotation_roundtrip(named: bool, no_reload: bool) {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let cert_path = directory.path().join("cert.pem");
@@ -123,8 +121,8 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
         std::fs::write(&cert_path, first.cert.pem()).unwrap();
         std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
-        let tcp = available_address();
-        let quic = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let tcp = free_address();
+        let quic = free_address();
         let mut config = json!([
             {"certificate_source":"shared", "type":"files", "cert":cert_path, "key":key_path},
             {"address":tcp.to_string(), "protocol":{"type":"tls", "tls_targets":{"proxy.test":{
@@ -170,7 +168,7 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
         assert_eq!(unchanged.get_ref().1.peer_certificates().unwrap()[0], *first.cert.der());
         std::fs::write(directory.path().join("new.key"), second.signing_key.serialize_pem()).unwrap();
         std::fs::rename(directory.path().join("new.key"), &key_path).unwrap();
-        let mut new_tls = timeout(Duration::from_secs(5), async {
+        let mut new_tls = timeout(HANG_LIMIT, async {
             loop {
                 let stream = connect_tls().await;
                 if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() { break stream; }
@@ -236,7 +234,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
         for kind in ["legacy", "named-pem", "named-source"] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.yaml");
-            let address = available_address();
+            let address = free_address();
             let cert_path = directory.path().join("new/cert.pem");
             let key_path = directory.path().join("new/key.pem");
             let first = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
@@ -282,7 +280,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
             let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
             std::fs::write(&cert_path, second.cert.pem()).unwrap();
             std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
-            timeout(Duration::from_secs(3), async {
+            timeout(HANG_LIMIT, async {
                 loop {
                     let stream = connector.connect("proxy.test".try_into().unwrap(), TcpStream::connect(address).await.unwrap()).await.unwrap();
                     if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() { break; }
@@ -298,11 +296,11 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
 
 #[tokio::test]
 async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let (challenge_listener, challenge) = reserve_address();
-        let (proxy_listener, proxy) = reserve_address();
+        let challenge = free_address();
+        let proxy = free_address();
         let mut config = json!([
             {"certificate_source": "managed", "type": "acme", "domains": ["proxy.test"],
                 "directory_url": "http://127.0.0.1:9/directory", "state_dir": directory.path().join("state"),
@@ -311,8 +309,6 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
                 "certificate_source": "managed", "protocol": {"type": "socks"}}}}
         ]);
         std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
-        drop(challenge_listener);
-        drop(proxy_listener);
         let mut child = Process::start(&path, &[]);
         child.wait_for("Servers ready").await;
         config[0]["challenge"] = json!({"type": "tls_alpn01"});
@@ -375,11 +371,11 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
 
 #[tokio::test]
 async fn unused_named_pem_rejection_recovers_from_file_creation() {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let pem = directory.path().join("new/unused.pem");
-        let address = available_address();
+        let address = free_address();
         let mut config = json!([{"address": address.to_string(), "protocol": {"type": "socks"}}]);
         std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
         let mut child = Process::start(&path, &[]);
@@ -429,7 +425,7 @@ async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencie
         let mut config = json!([
             {"pem": "outbound-cert", "path": cert_path},
             {"pem": "roots", "path": ca_path},
-            {"address": available_address().to_string(), "protocol": {"type": "tls",
+            {"address": free_address().to_string(), "protocol": {"type": "tls",
                 "default_tls_target": {"cert": first.cert.pem(), "key": first.signing_key.serialize_pem(),
                     "client_ca_certs": "roots", "protocol": {"type": "socks"}},
                 "shadowtls_targets": {"shadow.test": {"password": "test",
@@ -514,7 +510,7 @@ fn managed_check_has_no_network_state_or_bind_side_effects() {
         {"certificate_source":"managed", "type":"acme", "domains":["proxy.test"], "state_dir":state,
             "directory_url":format!("http://{challenge}/directory"),
             "challenge":{"type":"http01", "listen":[challenge.to_string()]}},
-        {"address":available_address().to_string(), "protocol":{"type":"tls", "tls_targets":{"proxy.test":{
+        {"address":free_address().to_string(), "protocol":{"type":"tls", "tls_targets":{"proxy.test":{
             "certificate_source":"managed", "protocol":{"type":"socks"}
         }}}}
     ]);

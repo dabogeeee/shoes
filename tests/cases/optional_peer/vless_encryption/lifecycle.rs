@@ -9,7 +9,7 @@ async fn reload(peer: &Peer, config: &Value) {
         unsafe { libc::kill(peer.process.id() as i32, libc::SIGHUP) },
         0
     );
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         while peer.logs().matches("Servers ready").count() == ready {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -19,7 +19,7 @@ async fn reload(peer: &Peer, config: &Value) {
 }
 
 async fn roundtrip(stream: &mut TcpStream, payload: &[u8]) {
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         stream.write_all(payload).await.unwrap();
         let mut reply = vec![0; payload.len()];
         stream.read_exact(&mut reply).await.unwrap();
@@ -36,10 +36,10 @@ async fn live_reload_resets_tickets_preserves_active_streams_and_rotates_keys() 
         for mode in ["native", "xorpub", "random"] {
             let (encryption, decryption, _) = credentials(mode, &["x25519"]);
             let (target, count, mut target_task) = echo().await;
-            let port = free_port().await;
+            let port = free_port();
             let mut config = server_config(Kind::Shoes, port, &decryption, false);
             let server = start(Kind::Shoes, port, config.clone()).await;
-            let client_port = free_port().await;
+            let client_port = free_port();
             let client = start(
                 peer,
                 client_port,
@@ -102,14 +102,14 @@ async fn expired_tickets_use_a_fresh_handshake_without_losing_the_request() {
             let (encryption, decryption, _) = credentials("random", &["x25519"]);
             let decryption = decryption.replace(".600s.", ".5-5s.");
             let (target, count, mut task) = echo().await;
-            let port = free_port().await;
+            let port = free_port();
             let server = start(
                 server_kind,
                 port,
                 server_config(server_kind, port, &decryption, false),
             )
             .await;
-            let proxy = free_port().await;
+            let proxy = free_port();
             let client = start(
                 client_kind,
                 proxy,
@@ -141,10 +141,10 @@ async fn shoes_client_rejects_stale_peer_ticket_without_replaying_application_da
         for mode in ["native", "xorpub", "random"] {
             let (encryption, decryption, _) = credentials(mode, &["x25519"]);
             let (target, count, mut task) = echo().await;
-            let port = free_port().await;
+            let port = free_port();
             let config = server_config(peer, port, &decryption, false);
             let server = start(peer, port, config.clone()).await;
-            let proxy = free_port().await;
+            let proxy = free_port();
             let client = start(
                 Kind::Shoes,
                 proxy,
@@ -180,14 +180,14 @@ async fn live_chacha_peer_clients_complete_fresh_and_resumed_handshakes() {
         for mode in ["native", "random"] {
             let (encryption, decryption, _) = credentials(mode, &["mlkem768"]);
             let (target, _, mut task) = echo().await;
-            let port = free_port().await;
+            let port = free_port();
             let server = start(
                 Kind::Shoes,
                 port,
                 server_config(Kind::Shoes, port, &decryption, false),
             )
             .await;
-            let proxy = free_port().await;
+            let proxy = free_port();
             let client = start_options(
                 peer,
                 proxy,

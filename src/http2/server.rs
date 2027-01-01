@@ -1,7 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use crate::copy_bidirectional::copy_spliceable;
-use crate::tcp::relay::{Interrupted, exchange_initial};
+use crate::tcp::relay::exchange_initial;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use subtle::ConstantTimeEq;
@@ -31,8 +31,8 @@ pub(crate) async fn serve(
     let budget = Arc::new(Budget::new(limit));
     let mut connection = crate::util::timeout_stream_setup(async {
         super::server_builder()
-            .initial_window_size(super::STREAM_WINDOW)
-            .initial_connection_window_size(super::CONNECTION_WINDOW)
+            .initial_window_size(super::SERVER_STREAM_WINDOW)
+            .initial_connection_window_size(super::SERVER_CONNECTION_WINDOW)
             .max_frame_size(16 * 1024)
             .max_header_list_size(16 * 1024)
             .max_concurrent_streams(limit.unwrap_or(1024).min(u32::MAX as usize) as u32)
@@ -247,7 +247,6 @@ async fn relay(
             crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
                 crate::util::timeout_stream_setup(exchange_initial(
-                    Interrupted::Retry,
                     &mut stream, &mut upstream.client_stream, upstream.early_data.take(), &prefix,
                 )),
             ).await?;

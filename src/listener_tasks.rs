@@ -165,6 +165,7 @@ impl Drop for ListenerTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test(start_paused = true)]
     async fn activation_retirement_timeout_retains_pending_socket_releases() {
@@ -209,7 +210,7 @@ mod tests {
             quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
         );
         let connecting = client.connect(address, "localhost").unwrap();
-        let incoming = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let incoming = tokio::time::timeout(HANG_LIMIT, listener.accept())
             .await
             .unwrap()
             .unwrap();
@@ -323,14 +324,7 @@ mod tests {
                 .unwrap()
         };
         let retirements = QuicRetirements::default();
-        // Keeps the released port out of the OS ephemeral pool used by parallel tests.
-        let start = rand::random::<u16>() % 10000;
-        let reservation = (0..10000)
-            .map(|offset| 10000 + (start + offset) % 10000)
-            .find_map(|port| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok())
-            .expect("no non-ephemeral UDP test port available");
-        let bind_address = reservation.local_addr().unwrap();
-        drop(reservation);
+        let bind_address = shoes_test_support::free_address();
         let listener = retirements
             .track(async { create_listener(bind_address) })
             .await;
@@ -362,13 +356,13 @@ mod tests {
 
         drop(listener);
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), server_conn.closed())
+            tokio::time::timeout(HANG_LIMIT, server_conn.closed())
                 .await
                 .unwrap(),
             quinn::ConnectionError::LocallyClosed,
         ));
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), client_conn.closed())
+            tokio::time::timeout(HANG_LIMIT, client_conn.closed())
                 .await
                 .unwrap(),
             quinn::ConnectionError::ApplicationClosed(_),
@@ -381,7 +375,7 @@ mod tests {
         let listener = create_listener(bind_address);
         for _ in 0..12 {
             let client = create_client();
-            let (connected, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+            let (connected, accepted) = tokio::time::timeout(HANG_LIMIT, async {
                 tokio::join!(
                     async { client.connect(target, "localhost").unwrap().await },
                     async { listener.accept().await.unwrap().accept().unwrap().await },

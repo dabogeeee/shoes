@@ -173,6 +173,7 @@ async fn respond(mut stream: TcpStream, source: &Source) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn cancellation_releases_listener_without_yielding() {
@@ -189,8 +190,8 @@ mod tests {
             }),
         )
         .unwrap();
-        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let address = listener.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
+        let listener = Arc::new(TcpListener::bind(address).await.unwrap());
         let weak = Arc::downgrade(&listener);
         let mut serving = Box::pin(serve(vec![listener], source.clone()));
         assert!(futures::poll!(&mut serving).is_pending());
@@ -206,15 +207,15 @@ mod tests {
 
     #[tokio::test]
     async fn exact_http_routing_expiry_and_bounded_headers() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let source = Source::new("test".into(), super::super::Spec::Acme(super::super::AcmeConfig {
                 domains: vec!["proxy.test".into()], directory_url: "http://127.0.0.1:9/directory".into(),
                 state_dir: "unused".into(), terms_of_service: Some("https://ca.test/terms".into()), contacts: vec![],
                 challenge: super::super::ChallengeConfig::Http01 { listen: vec![] }, ca_cert: None,
             })).unwrap();
             source.challenges.write().push(Pending { domain: "proxy.test".into(), token: "known-token".into(), authorization: "known-token.authorization".into(), expires: Instant::now() + Duration::from_secs(60), tls: None });
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
+            let address = shoes_test_support::free_address();
+            let listener = TcpListener::bind(address).await.unwrap();
             let mut serving = JoinSet::new();
             let serving_source = source.clone();
             serving.spawn(async move { serve(vec![Arc::new(listener)], serving_source).await });

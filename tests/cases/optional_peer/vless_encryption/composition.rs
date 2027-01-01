@@ -110,7 +110,7 @@ async fn wrapped_case(
     let (target, _, mut target_task) = echo().await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_port = free_port().await;
+    let server_port = free_port();
     let mut server_settings = server_config(server_kind, server_port, &decryption, vision);
     if server_kind == Kind::Mihomo && !encrypted {
         server_settings["listeners"][0]["allow-insecure"] = json!(true);
@@ -129,7 +129,7 @@ async fn wrapped_case(
         ),
     )
     .await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let mut client_settings =
         client_config(client_kind, client_port, server_port, &encryption, vision);
     if client_kind == Kind::Mihomo {
@@ -152,7 +152,7 @@ async fn wrapped_case(
     let data: Vec<_> = (0..32769).map(|n| (n % 251) as u8).collect();
     for _ in 0..2 {
         if vision {
-            let result = timeout(LIMIT, async {
+            let result = timeout(HANG_LIMIT, async {
                 let socket = socks_connect(client_port, cover).await?;
                 let mut stream = connector
                     .connect("localhost".try_into().unwrap(), socket)
@@ -207,7 +207,7 @@ async fn wrapped_case(
     let destination = (std::net::Ipv4Addr::LOCALHOST, udp.local_addr().port()).into();
     for _ in 0..2 {
         let association = timeout(
-            LIMIT,
+            HANG_LIMIT,
             Socks5UdpAssociation::connect("127.0.0.1", client_port),
         )
         .await
