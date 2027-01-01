@@ -39,7 +39,7 @@ shoes-ctl restart  # 校验配置并重启 shoes 服务
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `SHOES_REPO` | `cfal/shoes` | 下载预编译 Release 的 GitHub 仓库（若本 fork 发布 Release，可改为 `dabogeeee/shoes`） |
-| `SHOES_VERSION` | `latest` | 指定版本（如 `v0.3.8`） |
+| `SHOES_VERSION` | `latest` | 指定版本（如 `v0.4.0`） |
 | `SHOES_LIBC` | `musl` | Linux 目标 libc；默认 `musl` 静态链接以兼容所有 Debian 10/11/12/13 与 Alpine，Debian 也可设为 `gnu` |
 | `SHOES_SCRIPT_URL` | `https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh` | `shoes-ctl` 检查更新与更新自身使用的脚本源 URL |
 
@@ -47,7 +47,7 @@ shoes-ctl restart  # 校验配置并重启 shoes 服务
 
 1. **系统与架构检测**
    - 系统：自动识别 **Debian**（`apt` + `systemd`）与 **Alpine**（`apk` + `OpenRC`）。
-   - 架构：支持 `x86_64`、`aarch64`/`arm64`、`armv7l`、`mips`（大端序）。
+   - 架构：支持 `x86_64`、`aarch64`/`arm64`、`armv7l`、`mips` / `mipsel`。
    - 完整性校验：下载官方 Release 后自动核对 `SHA256SUMS`。
    - 双栈监听适配：自动检测内核 IPv6 与 `bindv6only`，避免在纯 IPv4 或 `bindv6only=1` VPS 上启动失败。
 

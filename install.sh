@@ -22,7 +22,7 @@
 set -eu
 
 # ---- 脚本版本与更新源 ----
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.1.1"
 SHOES_SCRIPT_URL="${SHOES_SCRIPT_URL:-https://raw.githubusercontent.com/dabogeeee/shoes/master/install.sh}"
 
 # ---- 可通过环境变量覆盖的默认参数 ----
@@ -534,13 +534,31 @@ detect_arch() {
             fi
             ;;
         mips)
-            # 官方 Release 仅提供大端序 MIPS32r2 static musl
-            ARCH_NORM="mips"
-            TARGET_TRIPLE="mips-unknown-linux-musl"
-            warn "官方 MIPS 预编译包仅支持大端序 (big-endian) MIPS32r2 软浮点 (约 32 MiB)。"
+            # 区分大小端序 (部分小端序内核 uname -m 也返回 mips)
+            _mips_le=0
+            if [ -r /bin/sh ]; then
+                _elf_hdr=$(od -An -N6 -tx1 /bin/sh 2>/dev/null | tr -d ' \t\r\n' || true)
+                case "$_elf_hdr" in
+                    7f454c46??01) _mips_le=1 ;;
+                esac
+            fi
+            if [ "$_mips_le" -eq 1 ]; then
+                ARCH_NORM="mipsel"
+                TARGET_TRIPLE="mipsel-unknown-linux-musl"
+                warn "检测到小端序 MIPS，选用 mipsel-unknown-linux-musl 静态包 (约 36 MiB，需 v0.4.0+)。"
+            else
+                ARCH_NORM="mips"
+                TARGET_TRIPLE="mips-unknown-linux-musl"
+                warn "检测到大端序 MIPS，选用 mips-unknown-linux-musl 静态包 (约 36 MiB)。"
+            fi
+            ;;
+        mipsel|mipsle)
+            ARCH_NORM="mipsel"
+            TARGET_TRIPLE="mipsel-unknown-linux-musl"
+            warn "选用小端序 MIPS32r2 静态包 mipsel-unknown-linux-musl (约 36 MiB，需 v0.4.0+)。"
             ;;
         *)
-            die "不支持的 CPU 架构: ${ARCH_RAW}。支持的 Linux 架构: x86_64, aarch64(arm64), armv7l, mips(大端序)。"
+            die "不支持的 CPU 架构: ${ARCH_RAW}。支持的 Linux 架构: x86_64, aarch64(arm64), armv7l, mips, mipsel。"
             ;;
     esac
 }

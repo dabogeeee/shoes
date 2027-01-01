@@ -39,7 +39,7 @@ shoes-ctl restart  # 校验配置并重启服务
 
 ### 脚本核心能力
 
-- **系统与架构自动识别**：纯 POSIX `sh`（无需预装 bash），自动适配 Debian（`apt` + `systemd`）与 Alpine（`apk` + `OpenRC`），支持 `x86_64`、`arm64 (aarch64)`、`armv7`、`mips`（大端序），下载官方 Release 并自动核验 `SHA256SUMS`。
+- **系统与架构自动识别**：纯 POSIX `sh`（无需预装 bash），自动适配 Debian（`apt` + `systemd`）与 Alpine（`apk` + `OpenRC`），支持 `x86_64`、`arm64 (aarch64)`、`armv7`、`mips` / `mipsel`，下载官方 Release 并自动核验 `SHA256SUMS`。
 - **灵活证书配置（基于 `shoes` 原生 `certificate_source`）**：
   - **内置 ACME 自动申请**：支持 Let's Encrypt `HTTP-01` / `TLS-ALPN-01`，实时拉取 CA 条款并自动续期热更新。
   - **自定义域名证书**：支持填写 `acme.sh` / `certbot` 路径（文件变动自动热重载）或终端粘贴 PEM（如 Cloudflare Origin CA）。
@@ -55,7 +55,7 @@ shoes-ctl restart  # 校验配置并重启服务
 
 ```sh
 # 从指定仓库或指定版本安装（默认使用 cfal/shoes 最新版本 + musl 静态二进制）
-SHOES_REPO=cfal/shoes SHOES_VERSION=v0.3.8 SHOES_LIBC=musl sh install.sh
+SHOES_REPO=cfal/shoes SHOES_VERSION=v0.4.0 SHOES_LIBC=musl sh install.sh
 ```
 
 完整使用说明、Cloudflare 配置与防火墙/安全组注意事项请阅读 [VPS_SETUP.md](VPS_SETUP.md)。
@@ -93,7 +93,7 @@ shoes examples/quickstart_socks.yaml
 
 ### 1. 预编译二进制
 
-从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载对应平台归档（支持 Linux `x86_64`/`aarch64`/`armv7`/`mips`、macOS Intel/Apple Silicon、Windows `x86_64`），并可使用附带的 `SHA256SUMS` 校验：
+从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载对应平台归档（支持 Linux `x86_64`/`aarch64`/`armv7`/`mips`/`mipsel`、macOS Intel/Apple Silicon、Windows `x86_64`），并可使用附带的 `SHA256SUMS` 校验：
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
